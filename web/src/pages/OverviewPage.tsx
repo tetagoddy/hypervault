@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowRight, HardDrive, Lock, Smartphone } from 'lucide-react';
+import { AlertTriangle, ArrowRight, ChevronRight, HardDrive, Lock, Smartphone } from 'lucide-react';
 import {
   AccountView,
   formatBytes,
@@ -11,8 +11,9 @@ import {
 } from '../api';
 import { ConnectGuide } from '../components/ConnectGuide';
 import { RateSample, Sparkline } from '../components/Sparkline';
+import { StorageRing } from '../components/StorageRing';
 
-const SEG_COLORS = ['#0F766E', '#2563EB', '#D97706', '#7C3AED', '#DB2777'];
+const SEG_COLORS = ['#0D84FF', '#FF6900', '#16B768', '#8B5CF6', '#EC4899'];
 
 export function OverviewPage({
   overview,
@@ -20,7 +21,9 @@ export function OverviewPage({
   snapshots,
   rateHistory,
   onNavigate,
+  onFilterBackupsByAccount,
   onSelectSnapshot,
+  onQuickCreateAndQR,
   notify,
 }: {
   overview: Overview | null;
@@ -28,22 +31,22 @@ export function OverviewPage({
   snapshots: Snapshot[];
   rateHistory: RateSample[];
   onNavigate: (p: Page) => void;
+  onFilterBackupsByAccount: (accountId: string) => void;
   onSelectSnapshot: (s: Snapshot) => void;
+  onQuickCreateAndQR: () => void;
   notify: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
   const peers = accounts.flatMap((a) => a.peers.map((p) => ({ ...p, accountLabel: a.label })));
   const recent = overview?.recentSnapshots && overview.recentSnapshots.length > 0 ? overview.recentSnapshots : snapshots.slice(0, 5);
   const diskTotal = overview?.diskTotalBytes || 0;
   const diskFree = overview?.diskFreeBytes || 0;
-  const diskUsed = Math.max(0, diskTotal - diskFree);
-  const diskPct = diskTotal > 0 ? Math.round((diskUsed / diskTotal) * 100) : 0;
 
   const hasAccount = accounts.length > 0;
   const hasAuth = accounts.some((a) => a.authenticated);
   const hasSnaps = snapshots.length > 0;
 
   return (
-    <div>
+    <div className="hv-page">
       <div className="page-header">
         <div>
           <h1 className="page-title">概览</h1>
@@ -53,10 +56,10 @@ export function OverviewPage({
         </div>
         <div className="row">
           <button className="btn" onClick={() => onNavigate('diagnostics')}>
-            运行自检
+            系统自检
           </button>
           <button className="btn btn-primary" onClick={() => onNavigate('accounts')}>
-            管理小米账号
+            小米账号
           </button>
         </div>
       </div>
@@ -66,12 +69,12 @@ export function OverviewPage({
           <div className="row">
             <AlertTriangle size={16} />
             <span>
-              备份存储空间剩余仅 <strong className="num">{formatBytes(overview.diskFreeBytes)}</strong>，已低于设定的{' '}
+              存储卷剩余空间仅 <strong className="num">{formatBytes(overview.diskFreeBytes)}</strong>，已低于设定的{' '}
               <strong className="num">{overview.lowSpaceWarnGb} GB</strong> 提醒阈值。
             </span>
           </div>
           <button className="btn btn-sm" onClick={() => onNavigate('retention')}>
-            配置清理规则
+            前往清理
           </button>
         </div>
       )}
@@ -87,82 +90,79 @@ export function OverviewPage({
         </div>
       )}
 
-      {/* KPI Row */}
-      <div className="grid-4" style={{ marginBottom: 16 }}>
-        <div className="card">
-          <div className="stat-label">在线手机</div>
+      {/* Interactive HyperOS KPI Tiles */}
+      <div className="grid-4 hv-stagger" style={{ marginBottom: 16 }}>
+        <div className="card hv-card-clickable" onClick={() => onNavigate('accounts')} role="button" tabIndex={0}>
+          <div className="stat-label">
+            <span>在线手机</span>
+            <ChevronRight size={14} style={{ color: 'var(--muted)' }} />
+          </div>
           <div className="stat-value">{overview?.onlinePeers ?? 0}</div>
           <div className="stat-sub">已绑定 {accounts.filter((a) => a.authenticated).length} / {accounts.length} 个账号</div>
         </div>
-        <div className="card">
-          <div className="stat-label">备份快照</div>
+
+        <div className="card hv-card-clickable" onClick={() => onNavigate('backups')} role="button" tabIndex={0}>
+          <div className="stat-label">
+            <span>备份快照</span>
+            <ChevronRight size={14} style={{ color: 'var(--muted)' }} />
+          </div>
           <div className="stat-value">{overview?.snapshotCount ?? 0}</div>
-          <div className="stat-sub">回收站 {overview?.trashCount ?? 0} 份 ({formatBytes(overview?.trashBytes ?? 0)})</div>
+          <div className="stat-sub">点击浏览、校验与下载</div>
         </div>
-        <div className="card">
-          <div className="stat-label">已用备份空间</div>
-          <div className="stat-value">{formatBytes(overview?.backupBytes ?? 0)}</div>
-          <div className="stat-sub">卷可用 {formatBytes(diskFree)}</div>
+
+        <div className="card hv-card-clickable" onClick={() => onNavigate('trash')} role="button" tabIndex={0}>
+          <div className="stat-label">
+            <span>回收站</span>
+            <ChevronRight size={14} style={{ color: 'var(--muted)' }} />
+          </div>
+          <div className="stat-value">{overview?.trashCount ?? 0}</div>
+          <div className="stat-sub">暂存占用 {formatBytes(overview?.trashBytes ?? 0)}</div>
         </div>
-        <div className="card">
-          <div className="stat-label">当前传输速率</div>
+
+        <div className="card hv-card-clickable" onClick={() => onNavigate('diagnostics')} role="button" tabIndex={0}>
+          <div className="stat-label">
+            <span>当前传输</span>
+            <ChevronRight size={14} style={{ color: 'var(--muted)' }} />
+          </div>
           <div className="stat-value">{formatRate(overview?.smbRxRate ?? 0)}</div>
           <div className="stat-sub num">下行还原 {formatRate(overview?.smbTxRate ?? 0)}</div>
         </div>
       </div>
 
-      {/* Sparkline + Storage Distribution */}
-      <div className="grid-2" style={{ marginBottom: 16 }}>
+      {/* Sparkline + HyperOS Storage Ring */}
+      <div className="grid-2 hv-stagger" style={{ marginBottom: 16 }}>
         <div className="card">
           <h3 className="card-title">实时传输趋势（最近 60 秒）</h3>
           <Sparkline samples={rateHistory} />
         </div>
 
         <div className="card">
-          <div className="row-between" style={{ marginBottom: 4 }}>
+          <div className="row-between" style={{ marginBottom: 12 }}>
             <h3 className="card-title" style={{ margin: 0 }}>
-              <HardDrive size={15} /> 存储空间分布
+              <HardDrive size={15} style={{ color: 'var(--accent-text)' }} /> 存储空间
             </h3>
-            <span className="stat-sub num">{diskTotal > 0 ? `磁盘已用 ${diskPct}%` : '等待卷统计'}</span>
+            <span className="stat-sub num">总容量 {diskTotal > 0 ? formatBytes(diskTotal) : '—'}</span>
           </div>
 
-          <div className="storage-track" title={`总容量 ${formatBytes(diskTotal)}`}>
-            {(overview?.accountStorage || []).map((as, idx) => {
-              const pct = diskTotal > 0 ? Math.max(as.bytes > 0 ? 1.5 : 0, (as.bytes / diskTotal) * 100) : 0;
-              return (
-                <div
+          <StorageRing totalBytes={diskTotal} freeBytes={diskFree} backupBytes={overview?.backupBytes ?? 0} />
+
+          {(overview?.accountStorage || []).length > 0 && (
+            <div className="row" style={{ marginTop: 14, gap: 8 }}>
+              {(overview?.accountStorage || []).map((as, idx) => (
+                <button
                   key={as.accountId}
-                  className="storage-seg"
-                  style={{ width: `${pct}%`, background: SEG_COLORS[idx % SEG_COLORS.length] }}
-                  title={`${as.label}: ${formatBytes(as.bytes)}`}
-                />
-              );
-            })}
-            {overview && overview.trashBytes && overview.trashBytes > 0 && diskTotal > 0 ? (
-              <div
-                className="storage-seg"
-                style={{ width: `${Math.max(1, (overview.trashBytes / diskTotal) * 100)}%`, background: 'var(--warn)' }}
-                title={`回收站: ${formatBytes(overview.trashBytes)}`}
-              />
-            ) : null}
-          </div>
-
-          <div style={{ display: 'grid', gap: 6 }}>
-            {(overview?.accountStorage || []).length === 0 ? (
-              <div className="stat-sub">暂无账号存储数据。</div>
-            ) : (
-              (overview?.accountStorage || []).map((as, idx) => (
-                <div key={as.accountId} className="row-between" style={{ fontSize: 12.5 }}>
-                  <span className="row" style={{ gap: 7 }}>
-                    <span className="dot" style={{ background: SEG_COLORS[idx % SEG_COLORS.length] }} />
-                    <span>{as.label}</span>
-                    <span className="stat-sub num">({as.snapshotCount} 份)</span>
-                  </span>
-                  <span className="num" style={{ fontWeight: 600 }}>{formatBytes(as.bytes)}</span>
-                </div>
-              ))
-            )}
-          </div>
+                  className="btn btn-sm"
+                  style={{ borderRadius: 999 }}
+                  onClick={() => onFilterBackupsByAccount(as.accountId)}
+                  title="查看该账号的备份快照"
+                >
+                  <span className="dot" style={{ background: SEG_COLORS[idx % SEG_COLORS.length] }} />
+                  <span>{as.label}</span>
+                  <span className="num" style={{ opacity: 0.7 }}>{formatBytes(as.bytes)}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
@@ -173,15 +173,16 @@ export function OverviewPage({
         hostIp={overview?.hostIp || '127.0.0.1'}
         kcpPortBase={overview?.kcpPortBase || 49521}
         onNavigate={onNavigate}
+        onQuickCreateAndQR={onQuickCreateAndQR}
         notify={notify}
       />
 
       {/* Online Devices + Recent Snapshots */}
-      <div className="grid-2">
+      <div className="grid-2 hv-stagger">
         <div className="card">
           <div className="row-between" style={{ marginBottom: 12 }}>
             <h3 className="card-title" style={{ margin: 0 }}>
-              <Smartphone size={15} /> 在线设备
+              <Smartphone size={15} style={{ color: 'var(--accent-text)' }} /> 在线设备
             </h3>
             <span className="stat-sub num">{peers.length} 台</span>
           </div>
@@ -195,15 +196,14 @@ export function OverviewPage({
                 <div
                   key={`${p.accountLabel}-${p.deviceId}`}
                   style={{
-                    padding: '10px 12px',
-                    borderRadius: 8,
-                    border: '1px solid var(--border)',
+                    padding: '11px 14px',
+                    borderRadius: 16,
                     background: 'var(--surface-2)',
                   }}
                 >
                   <div className="row-between">
                     <div className="row">
-                      <span className={`dot ${p.authenticated ? 'ok' : 'warn'}`} />
+                      <span className={`dot ${p.authenticated ? 'ok-pulse' : 'warn'}`} />
                       <strong style={{ fontSize: 13.5 }}>{p.marketName || p.name || p.model || '小米手机'}</strong>
                       <span className="badge badge-neutral">{p.accountLabel}</span>
                     </div>

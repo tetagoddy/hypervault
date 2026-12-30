@@ -7,7 +7,7 @@ import {
   LogOut,
   Menu,
   Moon,
-  Search,
+  RefreshCw,
   Settings as SettingsIcon,
   Sun,
   Trash2,
@@ -70,6 +70,7 @@ export function App() {
   const [page, setPage] = useState<Page>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   const [overview, setOverview] = useState<Overview | null>(null);
   const [accounts, setAccounts] = useState<AccountView[]>([]);
@@ -77,16 +78,18 @@ export function App() {
   const [restores, setRestores] = useState<RestoreTask[]>([]);
   const [rateHistory, setRateHistory] = useState<RateSample[]>([]);
   const [selectedSnapshot, setSelectedSnapshot] = useState<Snapshot | null>(null);
+  const [backupAcctFilter, setBackupAcctFilter] = useState('');
+  const [autoQRId, setAutoQRId] = useState<string | null>(null);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastSeq = useRef(1);
 
   const notify = useCallback((kind: 'ok' | 'err' | 'info', text: string) => {
     const id = toastSeq.current++;
-    setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+    setToasts((prev) => [...prev.slice(-2), { id, kind, text }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3600);
+    }, 3400);
   }, []);
 
   useEffect(() => {
@@ -152,8 +155,26 @@ export function App() {
   }, [authState.checked, authState.authed, refreshCore]);
 
   const navigate = (p: Page) => {
+    if (p !== 'backups') {
+      setBackupAcctFilter('');
+    }
     setPage(p);
     setMobileMenuOpen(false);
+  };
+
+  const quickCreateAndQR = async () => {
+    try {
+      const acct = await apiFetch<AccountView>('/api/v1/accounts', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      await apiFetch(`/api/v1/accounts/${acct.id}/qr/start`, { method: 'POST' });
+      await refreshCore();
+      setAutoQRId(acct.id);
+      navigate('accounts');
+    } catch (e: unknown) {
+      notify('err', e instanceof Error ? e.message : '创建账号失败');
+    }
   };
 
   if (!authState.checked) {
@@ -184,7 +205,7 @@ export function App() {
           <img src={logoSvg} alt="HyperVault" className="brand-logo" />
           <div style={{ minWidth: 0 }}>
             <div className="brand-name">HyperVault</div>
-            <div className="brand-sub">v{overview?.version || '0.2.0'}</div>
+            <div className="brand-sub">v{overview?.version || '0.3.0'}</div>
           </div>
           <button
             className="btn btn-ghost btn-icon mobile-menu-btn"
@@ -197,32 +218,29 @@ export function App() {
         </div>
 
         <nav className="nav-group">
-          <div className="nav-section-label">工作台</div>
           <button className={`nav-btn ${page === 'overview' ? 'active' : ''}`} onClick={() => navigate('overview')}>
-            <LayoutDashboard size={15} /> 概览
+            <LayoutDashboard size={16} /> 概览
           </button>
           <button className={`nav-btn ${page === 'accounts' ? 'active' : ''}`} onClick={() => navigate('accounts')}>
-            <Users size={15} /> 小米账号
+            <Users size={16} /> 小米账号
             {accounts.length > 0 && <span className="nav-badge">{accounts.length}</span>}
           </button>
           <button className={`nav-btn ${page === 'backups' ? 'active' : ''}`} onClick={() => navigate('backups')}>
-            <HardDrive size={15} /> 备份快照
+            <HardDrive size={16} /> 备份快照
             {snapshots.length > 0 && <span className="nav-badge">{snapshots.length}</span>}
           </button>
-
-          <div className="nav-section-label">维护与工具</div>
           <button className={`nav-btn ${page === 'trash' ? 'active' : ''}`} onClick={() => navigate('trash')}>
-            <Trash2 size={15} /> 回收站
+            <Trash2 size={16} /> 回收站
             {(overview?.trashCount || 0) > 0 && <span className="nav-badge">{overview?.trashCount}</span>}
           </button>
           <button className={`nav-btn ${page === 'retention' ? 'active' : ''}`} onClick={() => navigate('retention')}>
-            <Clock size={15} /> 自动清理
+            <Clock size={16} /> 自动清理
           </button>
           <button className={`nav-btn ${page === 'diagnostics' ? 'active' : ''}`} onClick={() => navigate('diagnostics')}>
-            <Activity size={15} /> 运行诊断
+            <Activity size={16} /> 运行诊断
           </button>
           <button className={`nav-btn ${page === 'settings' ? 'active' : ''}`} onClick={() => navigate('settings')}>
-            <SettingsIcon size={15} /> 系统设置
+            <SettingsIcon size={16} /> 系统设置
           </button>
         </nav>
 
@@ -256,19 +274,36 @@ export function App() {
           </div>
 
           <div className="topbar-right">
-            <div className={`live-pill ${activeTransfer ? 'active' : ''}`}>
-              <span className={`dot ${activeTransfer ? 'pulse' : 'ok'}`} />
+            <button
+              className={`live-pill ${activeTransfer ? 'active' : ''}`}
+              onClick={() => navigate('diagnostics')}
+              title="查看运行状态与实时日志"
+            >
+              <span className={`dot ${activeTransfer ? 'pulse' : 'ok-pulse'}`} />
               {activeTransfer
                 ? `传输中 · 收 ${formatRate(overview?.smbRxRate || 0)}`
                 : overview?.onlinePeers
                   ? `${overview.onlinePeers} 台手机在线`
                   : '待机中'}
-            </div>
+            </button>
 
-            <button className="kbd-btn" onClick={() => setPaletteOpen(true)} title="快捷跳转 (Ctrl+K)">
-              <Search size={13} />
-              <span>跳转</span>
-              <span className="kbd">Ctrl K</span>
+            <button
+              className="btn btn-ghost btn-icon"
+              onClick={async () => {
+                setRefreshing(true);
+                try {
+                  await refreshCore();
+                  notify('ok', '状态已刷新');
+                } catch {
+                  notify('err', '刷新失败');
+                } finally {
+                  setTimeout(() => setRefreshing(false), 350);
+                }
+              }}
+              title="立即刷新状态"
+              aria-label="刷新"
+            >
+              <RefreshCw size={15} className={refreshing ? 'hv-spin' : ''} />
             </button>
 
             <button
@@ -290,20 +325,35 @@ export function App() {
               snapshots={snapshots}
               rateHistory={rateHistory}
               onNavigate={navigate}
+              onFilterBackupsByAccount={(aid) => {
+                setBackupAcctFilter(aid);
+                setPage('backups');
+                setMobileMenuOpen(false);
+              }}
               onSelectSnapshot={(s) => {
                 setSelectedSnapshot(s);
                 navigate('backups');
               }}
+              onQuickCreateAndQR={() => void quickCreateAndQR()}
               notify={notify}
             />
           )}
-          {page === 'accounts' && <AccountsPage accounts={accounts} onRefresh={refreshCore} notify={notify} />}
+          {page === 'accounts' && (
+            <AccountsPage
+              accounts={accounts}
+              autoQRId={autoQRId}
+              onClearAutoQR={() => setAutoQRId(null)}
+              onRefresh={refreshCore}
+              notify={notify}
+            />
+          )}
           {page === 'backups' && (
             <BackupsPage
               accounts={accounts}
               snapshots={snapshots}
               restores={restores}
               overview={overview}
+              initialAccountFilter={backupAcctFilter}
               selectedSnapshot={selectedSnapshot}
               onSelectSnapshot={setSelectedSnapshot}
               onRefresh={refreshCore}
@@ -312,9 +362,15 @@ export function App() {
           )}
           {page === 'trash' && <TrashPage onRefreshCore={refreshCore} notify={notify} />}
           {page === 'retention' && <RetentionPage onRefreshCore={refreshCore} notify={notify} />}
-          {page === 'diagnostics' && <DiagnosticsPage accounts={accounts} notify={notify} />}
+          {page === 'diagnostics' && <DiagnosticsPage accounts={accounts} onNavigate={navigate} notify={notify} />}
           {page === 'settings' && (
-            <SettingsPage themePref={themePref} setThemePref={setThemePref} onRefreshCore={refreshCore} notify={notify} />
+            <SettingsPage
+              themePref={themePref}
+              setThemePref={setThemePref}
+              onRefreshCore={refreshCore}
+              onAuthChanged={checkAuth}
+              notify={notify}
+            />
           )}
         </main>
       </div>

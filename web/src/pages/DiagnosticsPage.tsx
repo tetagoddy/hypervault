@@ -1,12 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, AlertTriangle, XCircle, Copy, Download, Pause, Play, RefreshCw } from 'lucide-react';
-import { AccountView, apiFetch, copyToClipboard, LogEntry, SelfTestReport } from '../api';
+import { AccountView, apiFetch, copyToClipboard, LogEntry, Page, SelfTestReport } from '../api';
+import { SegmentedControl } from '../components/SegmentedControl';
+import { Switch } from '../components/Switch';
+
+const EVENT_LABELS: Record<string, string> = {
+  ready: '账号引擎已就绪',
+  status: '状态已同步',
+  qr_challenge: '已生成登录二维码',
+  qr_scanned: '手机已扫码，等待确认',
+  qr_confirmed: '小米账号扫码确认成功',
+  certs_enrolled: '设备互联证书已签发',
+  qr_cancelled: '已取消扫码',
+  qr_failed: '扫码登录未完成',
+};
 
 export function DiagnosticsPage({
   accounts,
+  onNavigate,
   notify,
 }: {
   accounts: AccountView[];
+  onNavigate: (p: Page) => void;
   notify: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
   const [selfTest, setSelfTest] = useState<SelfTestReport | null>(null);
@@ -18,24 +33,31 @@ export function DiagnosticsPage({
   const [acct, setAcct] = useState('');
   const [search, setSearch] = useState('');
   const [paused, setPaused] = useState(false);
+  const [showRaw, setShowRaw] = useState(false);
   const pausedRef = useRef(paused);
   const boxRef = useRef<HTMLDivElement>(null);
   pausedRef.current = paused;
 
-  const runSelfTest = useCallback(async () => {
-    setTesting(true);
-    try {
-      const res = await apiFetch<SelfTestReport>('/api/v1/diagnostics/selftest');
-      setSelfTest(res);
-    } catch (e: unknown) {
-      notify('err', e instanceof Error ? e.message : '自检失败');
-    } finally {
-      setTesting(false);
-    }
-  }, [notify]);
+  const runSelfTest = useCallback(
+    async (manual = false) => {
+      setTesting(true);
+      try {
+        const res = await apiFetch<SelfTestReport>('/api/v1/diagnostics/selftest');
+        setSelfTest(res);
+        if (manual) {
+          notify('ok', res.overall === 'ok' ? '系统自检全部正常' : '自检完成，请查看提示项');
+        }
+      } catch (e: unknown) {
+        notify('err', e instanceof Error ? e.message : '自检失败');
+      } finally {
+        setTesting(false);
+      }
+    },
+    [notify],
+  );
 
   useEffect(() => {
-    void runSelfTest();
+    void runSelfTest(false);
   }, [runSelfTest]);
 
   useEffect(() => {
@@ -74,7 +96,7 @@ export function DiagnosticsPage({
   });
 
   return (
-    <div>
+    <div className="hv-page">
       <div className="page-header">
         <div>
           <h1 className="page-title">运行诊断</h1>
@@ -84,7 +106,7 @@ export function DiagnosticsPage({
 
       {/* Self-test card */}
       <div className="card" style={{ marginBottom: 16 }}>
-        <div className="row-between" style={{ marginBottom: 12 }}>
+        <div className="row-between" style={{ marginBottom: 14 }}>
           <div className="row">
             <h3 className="card-title" style={{ margin: 0 }}>系统自检</h3>
             {selfTest && (
@@ -93,34 +115,47 @@ export function DiagnosticsPage({
               </span>
             )}
           </div>
-          <button className="btn btn-sm" disabled={testing} onClick={() => void runSelfTest()}>
-            <RefreshCw size={12} /> {testing ? '检查中...' : '重新检查'}
+          <button className="btn btn-sm" disabled={testing} onClick={() => void runSelfTest(true)}>
+            <RefreshCw size={12} className={testing ? 'hv-spin' : ''} /> {testing ? '检查中...' : '重新检查'}
           </button>
         </div>
 
         {!selfTest ? (
           <div className="empty-state" style={{ padding: 18 }}>正在执行系统检查...</div>
         ) : (
-          <div className="grid-2" style={{ gap: 10 }}>
+          <div className="grid-2 hv-stagger" style={{ gap: 10 }}>
             {selfTest.checks.map((c) => (
               <div
                 key={c.id}
                 style={{
                   display: 'flex',
                   alignItems: 'flex-start',
+                  justifyContent: 'space-between',
                   gap: 10,
-                  padding: '10px 12px',
-                  borderRadius: 8,
+                  padding: '12px 14px',
+                  borderRadius: 16,
                   background: 'var(--bg-subtle)',
                 }}
               >
-                <span style={{ marginTop: 2, flexShrink: 0, color: c.status === 'ok' ? 'var(--ok)' : c.status === 'warn' ? 'var(--warn)' : 'var(--danger)' }}>
-                  {c.status === 'ok' ? <CheckCircle2 size={16} /> : c.status === 'warn' ? <AlertTriangle size={16} /> : <XCircle size={16} />}
-                </span>
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 13, fontWeight: 600 }}>{c.name}</div>
-                  <div className="stat-sub" style={{ marginTop: 2, wordBreak: 'break-word' }}>{c.detail}</div>
+                <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, minWidth: 0 }}>
+                  <span style={{ marginTop: 2, flexShrink: 0, color: c.status === 'ok' ? 'var(--ok)' : c.status === 'warn' ? 'var(--warn)' : 'var(--danger)' }}>
+                    {c.status === 'ok' ? <CheckCircle2 size={16} /> : c.status === 'warn' ? <AlertTriangle size={16} /> : <XCircle size={16} />}
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 13.5, fontWeight: 600 }}>{c.name}</div>
+                    <div className="stat-sub" style={{ marginTop: 2, wordBreak: 'break-word' }}>{c.detail}</div>
+                  </div>
                 </div>
+                {c.status !== 'ok' && c.id === 'accounts' && (
+                  <button className="btn btn-sm" style={{ flexShrink: 0 }} onClick={() => onNavigate('accounts')}>
+                    去添加
+                  </button>
+                )}
+                {c.status !== 'ok' && c.id === 'disk_space' && (
+                  <button className="btn btn-sm" style={{ flexShrink: 0 }} onClick={() => onNavigate('retention')}>
+                    去清理
+                  </button>
+                )}
               </div>
             ))}
           </div>
@@ -133,11 +168,12 @@ export function DiagnosticsPage({
           <div className="row">
             <h3 className="card-title" style={{ margin: 0 }}>实时事件流</h3>
             <span className="badge badge-neutral">
-              <span className={`dot ${sseConnected ? 'ok' : 'warn'}`} />
-              {sseConnected ? '已连接' : '连接中'}
+              <span className={`dot ${sseConnected ? 'ok-pulse' : 'warn'}`} />
+              {sseConnected ? '已连接' : '重连中'}
             </span>
           </div>
           <div className="row">
+            <Switch checked={showRaw} onChange={setShowRaw} label="原始字段" />
             <button className="btn btn-sm" onClick={() => setPaused((p) => !p)}>
               {paused ? <Play size={13} /> : <Pause size={13} />} {paused ? '继续' : '暂停'}
             </button>
@@ -155,19 +191,23 @@ export function DiagnosticsPage({
             </button>
             <button className="btn btn-sm" onClick={() => setLogs([])}>清屏</button>
             <a className="btn btn-primary btn-sm" href="/api/v1/diagnostics/export">
-              <Download size={13} /> 导出 JSONL
+              <Download size={13} /> 导出
             </a>
           </div>
         </div>
 
         <div className="row" style={{ marginBottom: 12 }}>
-          <div className="segmented">
-            <button className={level === 'all' ? 'active' : ''} onClick={() => setLevel('all')}>全部</button>
-            <button className={level === 'info' ? 'active' : ''} onClick={() => setLevel('info')}>INFO</button>
-            <button className={level === 'warn' ? 'active' : ''} onClick={() => setLevel('warn')}>WARN</button>
-            <button className={level === 'error' ? 'active' : ''} onClick={() => setLevel('error')}>ERROR</button>
-          </div>
-          <select className="select" style={{ width: 170, padding: '6px 10px', fontSize: 12.5 }} value={acct} onChange={(e) => setAcct(e.target.value)}>
+          <SegmentedControl
+            value={level}
+            options={[
+              { value: 'all', label: '全部' },
+              { value: 'info', label: 'INFO' },
+              { value: 'warn', label: 'WARN' },
+              { value: 'error', label: 'ERROR' },
+            ]}
+            onChange={setLevel}
+          />
+          <select className="select" style={{ width: 170, padding: '7px 12px', fontSize: 12.5 }} value={acct} onChange={(e) => setAcct(e.target.value)}>
             <option value="">全部账号</option>
             {accounts.map((a) => (
               <option key={a.id} value={a.id}>{a.label}</option>
@@ -175,7 +215,7 @@ export function DiagnosticsPage({
           </select>
           <input
             className="input"
-            style={{ maxWidth: 240, padding: '6px 10px', fontSize: 12.5 }}
+            style={{ maxWidth: 240, padding: '7px 12px', fontSize: 12.5 }}
             placeholder="过滤关键词..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -183,12 +223,15 @@ export function DiagnosticsPage({
         </div>
 
         <div className="log-console" ref={boxRef}>
-          {filtered.map((l) => (
-            <div key={`${l.seq}-${l.ts}`} className={`log-line log-${l.level}`}>
-              [{l.ts.slice(11, 19)}] [{l.level.toUpperCase()}] [{l.source}
-              {l.accountId ? `:${l.accountId}` : ''}] {l.message} {l.data ? JSON.stringify(l.data) : ''}
-            </div>
-          ))}
+          {filtered.map((l) => {
+            const label = !showRaw && EVENT_LABELS[l.message] ? `${EVENT_LABELS[l.message]} (${l.message})` : l.message;
+            return (
+              <div key={`${l.seq}-${l.ts}`} className={`log-line log-${l.level}`}>
+                [{l.ts.slice(11, 19)}] [{l.level.toUpperCase()}] [{l.source}
+                {l.accountId ? `:${l.accountId}` : ''}] {label} {showRaw && l.data ? JSON.stringify(l.data) : ''}
+              </div>
+            );
+          })}
           {filtered.length === 0 && <div style={{ opacity: 0.6 }}>等待日志事件...</div>}
         </div>
       </div>

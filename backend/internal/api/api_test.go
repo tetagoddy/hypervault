@@ -177,4 +177,22 @@ func TestPreviewSelfTestMetaAndWebhookEndpoints(t *testing.T) {
 	if pvRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for missing account/traversal, got %d", pvRec.Code)
 	}
+
+	// Retention dry-run honors inline policy payload
+	retReq := httptest.NewRequest("POST", "/api/v1/retention/run", strings.NewReader(`{"dryRun":true,"policy":{"enabled":true,"scheduleTime":"04:00","keepCount":2,"maxAgeDays":0,"moveToTrash":true}}`))
+	retReq.RemoteAddr = "127.0.0.1:50000"
+	retRec := httptest.NewRecorder()
+	handler.ServeHTTP(retRec, retReq)
+	if retRec.Code != http.StatusOK {
+		t.Fatalf("retention dryrun failed: %d %s", retRec.Code, retRec.Body.String())
+	}
+
+	// Settings syncDisplayNameToAccounts succeeds cleanly
+	setReq := httptest.NewRequest("PUT", "/api/v1/settings", strings.NewReader(`{"displayName":"Mi NAS 2","syncDisplayNameToAccounts":true}`))
+	setReq.RemoteAddr = "127.0.0.1:50000"
+	setRec := httptest.NewRecorder()
+	handler.ServeHTTP(setRec, setReq)
+	if setRec.Code != http.StatusOK {
+		t.Fatalf("settings sync failed: %d %s", setRec.Code, setRec.Body.String())
+	}
 }

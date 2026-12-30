@@ -8,27 +8,44 @@ const IPV4_RE = /^(\d{1,3}\.){3}\d{1,3}$/;
 
 export function AccountsPage({
   accounts,
+  autoQRId,
+  onClearAutoQR,
   onRefresh,
   notify,
 }: {
   accounts: AccountView[];
+  autoQRId: string | null;
+  onClearAutoQR: () => void;
   onRefresh: () => Promise<void>;
   notify: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
   const [creating, setCreating] = useState(false);
   const [qrAccountId, setQrAccountId] = useState<string | null>(null);
+  const [qrOverride, setQrOverride] = useState<AccountView | null>(null);
   const [targetInputs, setTargetInputs] = useState<Record<string, string>>({});
   const [editTarget, setEditTarget] = useState<AccountView | null>(null);
   const [editLabel, setEditLabel] = useState('');
   const [editDisplayName, setEditDisplayName] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<AccountView | null>(null);
+  const [busyAcct, setBusyAcct] = useState<string | null>(null);
 
-  const qrAccount = accounts.find((a) => a.id === qrAccountId) || null;
+  const qrAccount =
+    (qrAccountId && (qrOverride?.id === qrAccountId ? qrOverride : accounts.find((a) => a.id === qrAccountId))) || null;
+
+  useEffect(() => {
+    if (autoQRId) {
+      setQrOverride(null);
+      setQrAccountId(autoQRId);
+      onClearAutoQR();
+    }
+  }, [autoQRId, onClearAutoQR]);
 
   useEffect(() => {
     if (qrAccount && qrAccount.qr.state === 'confirmed') {
       const t = setTimeout(() => {
         setQrAccountId(null);
+        setQrOverride(null);
         notify('ok', `账号 ${qrAccount.label} 授权成功`);
         void onRefresh();
       }, 900);
@@ -45,7 +62,7 @@ export function AccountsPage({
     return () => window.removeEventListener('keydown', onKey);
   }, [editTarget]);
 
-  const createAccount = async () => {
+  const createAccount = async (andScan = false) => {
     setCreating(true);
     try {
       const res = await apiFetch<AccountView>('/api/v1/accounts', {
@@ -53,7 +70,13 @@ export function AccountsPage({
         body: JSON.stringify({}),
       });
       await onRefresh();
-      notify('ok', `已创建账号槽位：${res.label}`);
+      if (andScan) {
+        await apiFetch(`/api/v1/accounts/${res.id}/qr/start`, { method: 'POST' });
+        setQrOverride(res);
+        setQrAccountId(res.id);
+      } else {
+        notify('ok', `已创建账号槽位：${res.label}`);
+      }
     } catch (e: unknown) {
       notify('err', e instanceof Error ? e.message : '创建失败');
     } finally {
@@ -64,8 +87,11 @@ export function AccountsPage({
   const startQR = async (id: string) => {
     try {
       await apiFetch(`/api/v1/accounts/${id}/qr/start`, { method: 'POST' });
+      const base = accounts.find((a) => a.id === id);
+      if (base) {
+        setQrOverride({ ...base, qr: { active: true, state: 'waiting' } });
+      }
       setQrAccountId(id);
-      await onRefresh();
     } catch (e: unknown) {
       notify('err', e instanceof Error ? e.message : '拉取二维码失败');
     }
@@ -73,6 +99,7 @@ export function AccountsPage({
 
   const cancelQR = async (id: string) => {
     setQrAccountId(null);
+    setQrOverride(null);
     try {
       await apiFetch(`/api/v1/accounts/${id}/qr/cancel`, { method: 'POST' });
       await onRefresh();
@@ -82,6 +109,7 @@ export function AccountsPage({
   };
 
   const togglePause = async (acct: AccountView) => {
+    setBusyAcct(acct.id);
     try {
       await apiFetch(`/api/v1/accounts/${acct.id}`, {
         method: 'PATCH',
@@ -91,6 +119,8 @@ export function AccountsPage({
       notify('ok', acct.paused ? `已恢复 ${acct.label}` : `已暂停 ${acct.label}`);
     } catch (e: unknown) {
       notify('err', e instanceof Error ? e.message : '操作失败');
+    } finally {
+      setBusyAcct(null);
     }
   };
 
@@ -100,53 +130,65 @@ export function AccountsPage({
       notify('err', '请输入有效的 IPv4 地址，例如 192.168.8.102');
       return;
     }
-    const next = Array.from(new Set([...(acct.directedTargets || []), ip]));
-    await apiFetch(`/api/v1/accounts/${acct.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ directedTargets: next }),
-    });
-    setTargetInputs((prev) => ({ ...prev, [acct.id]: '' }));
-    await onRefresh();
-    notify('ok', `已添加定向连接地址 ${ip}`);
+    setBusyAcct(acct.id);
+    try {
+      const next = Array.from(new Set([...(acct.directedTargets || []), ip]));
+      await apiFetch(`/api/v1/accounts/${acct.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ directedTargets: next }),
+      });
+      setTargetInputs((prev) => ({ ...prev, [acct.id]: '' }));
+      await onRefresh();
+      notify('ok', `已添加定向连接地址 ${ip}`);
+    } catch (e: unknown) {
+      notify('err', e instanceof Error ? e.message : '添加失败');
+    } finally {
+      setBusyAcct(null);
+    }
   };
 
   const removeDirectedTarget = async (acct: AccountView, ip: string) => {
-    const next = (acct.directedTargets || []).filter((x) => x !== ip);
-    await apiFetch(`/api/v1/accounts/${acct.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ directedTargets: next }),
-    });
-    await onRefresh();
+    try {
+      const next = (acct.directedTargets || []).filter((x) => x !== ip);
+      await apiFetch(`/api/v1/accounts/${acct.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ directedTargets: next }),
+      });
+      await onRefresh();
+      notify('ok', `已移除 ${ip}`);
+    } catch (e: unknown) {
+      notify('err', e instanceof Error ? e.message : '移除失败');
+    }
   };
 
   return (
-    <div>
+    <div className="hv-page">
       <div className="page-header">
         <div>
           <h1 className="page-title">小米账号</h1>
-          <p className="page-desc">可同时绑定多个小米账号，各自拥有独立备份目录、设备证书与传输端口。</p>
+          <p className="page-desc">支持多小米账号并行接收，各自拥有独立备份目录、设备证书与端口。</p>
         </div>
-        <button className="btn btn-primary" onClick={createAccount} disabled={creating}>
-          <Plus size={15} /> {creating ? '正在创建...' : '添加账号槽位'}
+        <button className="btn btn-primary" onClick={() => void createAccount(false)} disabled={creating}>
+          <Plus size={15} /> {creating ? '创建中...' : '添加账号槽位'}
         </button>
       </div>
 
       {accounts.length === 0 ? (
         <div className="card empty-state">
-          <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text)', marginBottom: 6 }}>还没有小米账号槽位</div>
-          <div style={{ marginBottom: 14 }}>点击右上角「添加账号槽位」，再用手机小米账号扫码即可开始接收备份。</div>
-          <button className="btn btn-primary" onClick={createAccount} disabled={creating}>
-            <Plus size={14} /> 立即添加第一个账号
+          <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--text)', marginBottom: 6 }}>还没有小米账号槽位</div>
+          <div style={{ marginBottom: 16 }}>点击下方按钮即可创建槽位并直接弹出扫码框。</div>
+          <button className="btn btn-primary" onClick={() => void createAccount(true)} disabled={creating}>
+            <QrCode size={14} /> 创建账号并扫码
           </button>
         </div>
       ) : (
-        <div className="grid-2">
+        <div className="grid-2 hv-stagger">
           {accounts.map((acct) => (
             <div className="card" key={acct.id}>
               <div className="row-between" style={{ marginBottom: 12 }}>
                 <div>
                   <div className="row" style={{ gap: 8 }}>
-                    <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>{acct.label}</h3>
+                    <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>{acct.label}</h3>
                     {acct.paused ? (
                       <span className="badge badge-warn">已暂停</span>
                     ) : acct.authenticated ? (
@@ -176,15 +218,15 @@ export function AccountsPage({
                   display: 'grid',
                   gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
                   gap: 8,
-                  padding: '10px 12px',
-                  borderRadius: 8,
+                  padding: '12px 14px',
+                  borderRadius: 16,
                   background: 'var(--bg-subtle)',
                   fontSize: 12.5,
-                  marginBottom: 12,
+                  marginBottom: 14,
                 }}
               >
                 <div className="row" style={{ gap: 6 }}>
-                  <span className={`dot ${acct.engineRunning ? 'ok' : 'danger'}`} />
+                  <span className={`dot ${acct.engineRunning ? 'ok-pulse' : 'danger'}`} />
                   <span>发现与认证：{acct.engineRunning ? '运行中' : '未启动'}</span>
                 </div>
                 <div className="row" style={{ gap: 6 }}>
@@ -201,7 +243,7 @@ export function AccountsPage({
                   <span>端口：</span>
                   <button
                     className="btn-ghost btn-sm mono"
-                    style={{ padding: '1px 5px', fontSize: 11.5 }}
+                    style={{ padding: '2px 7px', fontSize: 11.5, borderRadius: 999 }}
                     title="点击复制端口"
                     onClick={async () => {
                       const ok = await copyToClipboard(`KCP ${acct.kcpPort} / SMB ${acct.smbPort}`);
@@ -229,12 +271,12 @@ export function AccountsPage({
                       if (e.key === 'Enter') void addDirectedTarget(acct);
                     }}
                   />
-                  <button className="btn btn-sm" onClick={() => void addDirectedTarget(acct)}>
+                  <button className="btn btn-sm" disabled={busyAcct === acct.id} onClick={() => void addDirectedTarget(acct)}>
                     添加
                   </button>
                 </div>
                 {acct.directedTargets && acct.directedTargets.length > 0 && (
-                  <div className="row" style={{ marginTop: 7 }}>
+                  <div className="row" style={{ marginTop: 8 }}>
                     {acct.directedTargets.map((ip) => (
                       <span key={ip} className="badge badge-neutral mono" style={{ gap: 6 }}>
                         {ip}
@@ -256,7 +298,7 @@ export function AccountsPage({
                 <button className="btn btn-primary btn-sm" onClick={() => void startQR(acct.id)}>
                   <QrCode size={13} /> {acct.authenticated ? '重新扫码' : '扫码绑定'}
                 </button>
-                <button className="btn btn-sm" onClick={() => void togglePause(acct)}>
+                <button className="btn btn-sm" disabled={busyAcct === acct.id} onClick={() => void togglePause(acct)}>
                   {acct.paused ? <Play size={13} /> : <Pause size={13} />}
                   {acct.paused ? '恢复接收' : '暂停接收'}
                 </button>
@@ -269,13 +311,19 @@ export function AccountsPage({
         </div>
       )}
 
-      <QRModal account={qrAccount} onRetry={startQR} onCancel={cancelQR} notify={notify} />
+      <QRModal
+        account={qrAccount}
+        onAccountSnapshot={(fresh) => setQrOverride(fresh)}
+        onRetry={startQR}
+        onCancel={cancelQR}
+        notify={notify}
+      />
 
       {editTarget && (
         <div className="modal-backdrop" onClick={() => setEditTarget(null)}>
           <div className="modal" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
             <div className="row-between" style={{ marginBottom: 12 }}>
-              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>编辑账号信息</h3>
+              <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>编辑账号信息</h3>
               <button className="btn btn-ghost btn-icon" onClick={() => setEditTarget(null)} aria-label="关闭">
                 <X size={15} />
               </button>
@@ -292,7 +340,9 @@ export function AccountsPage({
               <button className="btn" onClick={() => setEditTarget(null)}>取消</button>
               <button
                 className="btn btn-primary"
+                disabled={savingEdit}
                 onClick={async () => {
+                  setSavingEdit(true);
                   try {
                     await apiFetch(`/api/v1/accounts/${editTarget.id}`, {
                       method: 'PATCH',
@@ -306,10 +356,12 @@ export function AccountsPage({
                     notify('ok', '账号信息已更新');
                   } catch (e: unknown) {
                     notify('err', e instanceof Error ? e.message : '更新失败');
+                  } finally {
+                    setSavingEdit(false);
                   }
                 }}
               >
-                保存
+                {savingEdit ? '保存中...' : '保存'}
               </button>
             </div>
           </div>

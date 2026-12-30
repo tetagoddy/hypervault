@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { apiFetch, formatBytes, RetentionPolicy, RetentionRunResult } from '../api';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { Switch } from '../components/Switch';
 
 function reasonLabel(r: string): string {
   if (r === 'exceeds_keep_count') return '超出保留份数';
@@ -15,19 +16,29 @@ export function RetentionPage({
   onRefreshCore: () => Promise<void>;
   notify: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
-  const [policy, setPolicy] = useState<RetentionPolicy>({
+  const [savedPolicy, setSavedPolicy] = useState<RetentionPolicy>({
     enabled: false,
     scheduleTime: '03:30',
     keepCount: 7,
     maxAgeDays: 0,
     moveToTrash: true,
   });
+  const [policy, setPolicy] = useState<RetentionPolicy>(savedPolicy);
   const [preview, setPreview] = useState<RetentionRunResult | null>(null);
   const [confirmRun, setConfirmRun] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
 
   useEffect(() => {
-    void apiFetch<{ policy: RetentionPolicy }>('/api/v1/retention').then((d) => setPolicy(d.policy));
-  }, []);
+    void apiFetch<{ policy: RetentionPolicy }>('/api/v1/retention')
+      .then((d) => {
+        setSavedPolicy(d.policy);
+        setPolicy(d.policy);
+      })
+      .catch((e: unknown) => notify('err', e instanceof Error ? e.message : '加载策略失败'));
+  }, [notify]);
+
+  const dirty = JSON.stringify(policy) !== JSON.stringify(savedPolicy);
 
   const summaryParts: string[] = [];
   if (policy.keepCount > 0) summaryParts.push(`每台设备保留最新 ${policy.keepCount} 份`);
@@ -35,10 +46,13 @@ export function RetentionPage({
   const ruleText = summaryParts.length > 0 ? summaryParts.join('，且') : '当前未限制份数与天数';
 
   return (
-    <div>
+    <div className="hv-page">
       <div className="page-header">
         <div>
-          <h1 className="page-title">自动清理</h1>
+          <div className="row" style={{ gap: 10 }}>
+            <h1 className="page-title">自动清理</h1>
+            {dirty && <span className="badge badge-warn">有未保存改动</span>}
+          </div>
           <p className="page-desc">已锁定的快照、正在备份中的快照与活跃还原视图会自动跳过。</p>
         </div>
       </div>
@@ -46,11 +60,11 @@ export function RetentionPage({
       <div className="card" style={{ maxWidth: 680 }}>
         <div
           style={{
-            padding: '10px 13px',
-            borderRadius: 8,
+            padding: '12px 15px',
+            borderRadius: 16,
             background: 'var(--bg-subtle)',
             fontSize: 13,
-            marginBottom: 16,
+            marginBottom: 18,
             color: 'var(--text-2)',
           }}
         >
@@ -58,10 +72,13 @@ export function RetentionPage({
           {policy.moveToTrash ? '清理后先移入回收站' : '直接永久删除'}。
         </div>
 
-        <label className="row" style={{ marginBottom: 16, cursor: 'pointer', fontWeight: 500 }}>
-          <input type="checkbox" checked={policy.enabled} onChange={(e) => setPolicy({ ...policy, enabled: e.target.checked })} />
-          <span>开启每日定时清理</span>
-        </label>
+        <div style={{ marginBottom: 18 }}>
+          <Switch
+            checked={policy.enabled}
+            onChange={(enabled) => setPolicy({ ...policy, enabled })}
+            label="开启每日定时清理"
+          />
+        </div>
 
         <div className="grid-3">
           <div className="field">
@@ -78,32 +95,53 @@ export function RetentionPage({
           </div>
         </div>
 
-        <label className="row" style={{ marginBottom: 18, cursor: 'pointer' }}>
-          <input type="checkbox" checked={policy.moveToTrash} onChange={(e) => setPolicy({ ...policy, moveToTrash: e.target.checked })} />
-          <span>优先移入回收站，避免误删</span>
-        </label>
+        <div style={{ marginBottom: 20 }}>
+          <Switch
+            checked={policy.moveToTrash}
+            onChange={(moveToTrash) => setPolicy({ ...policy, moveToTrash })}
+            label="优先移入回收站，避免误删"
+          />
+        </div>
 
         <div className="row">
           <button
             className="btn btn-primary"
+            disabled={saving}
             onClick={async () => {
-              await apiFetch('/api/v1/retention', { method: 'PUT', body: JSON.stringify(policy) });
-              notify('ok', '清理策略已保存');
+              setSaving(true);
+              try {
+                await apiFetch('/api/v1/retention', { method: 'PUT', body: JSON.stringify(policy) });
+                setSavedPolicy(policy);
+                notify('ok', '清理策略已保存');
+              } catch (e: unknown) {
+                notify('err', e instanceof Error ? e.message : '保存失败');
+              } finally {
+                setSaving(false);
+              }
             }}
           >
-            保存策略
+            {saving ? '保存中...' : '保存策略'}
           </button>
           <button
             className="btn"
+            disabled={previewing}
             onClick={async () => {
-              const res = await apiFetch<RetentionRunResult>('/api/v1/retention/run', {
-                method: 'POST',
-                body: JSON.stringify({ dryRun: true }),
-              });
-              setPreview(res);
+              setPreviewing(true);
+              try {
+                const res = await apiFetch<RetentionRunResult>('/api/v1/retention/run', {
+                  method: 'POST',
+                  body: JSON.stringify({ dryRun: true, policy }),
+                });
+                setPreview(res);
+                notify('info', `试算完成：匹配 ${res.candidates.length} 个快照`);
+              } catch (e: unknown) {
+                notify('err', e instanceof Error ? e.message : '试算失败');
+              } finally {
+                setPreviewing(false);
+              }
             }}
           >
-            预览待清理项
+            {previewing ? '计算中...' : '预览待清理项'}
           </button>
           <button className="btn btn-danger" onClick={() => setConfirmRun(true)}>
             立即执行一次
@@ -111,9 +149,9 @@ export function RetentionPage({
         </div>
 
         {preview && (
-          <div style={{ marginTop: 18, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
-            <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>
-              {preview.dryRun ? '预览结果' : '执行结果'}：匹配 <span className="num">{preview.candidates.length}</span> 个快照，
+          <div style={{ marginTop: 18, paddingTop: 16, borderTop: '1px solid var(--border)' }}>
+            <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 8 }}>
+              {preview.dryRun ? '预览结果（按当前表单规则试算）' : '执行结果'}：匹配 <span className="num">{preview.candidates.length}</span> 个快照，
               {preview.dryRun ? '预计释放' : '已释放'} <span className="num">{formatBytes(preview.freedBytes)}</span>
             </div>
             {preview.candidates.length === 0 ? (
@@ -121,7 +159,7 @@ export function RetentionPage({
             ) : (
               <div style={{ display: 'grid', gap: 6 }}>
                 {preview.candidates.map((c, idx) => (
-                  <div key={idx} className="row-between" style={{ fontSize: 12.5, padding: '6px 10px', borderRadius: 6, background: 'var(--bg-subtle)' }}>
+                  <div key={idx} className="row-between" style={{ fontSize: 12.5, padding: '8px 12px', borderRadius: 12, background: 'var(--bg-subtle)' }}>
                     <span>
                       {c.deviceName} / <span className="mono">{c.snapshotName}</span>
                     </span>
@@ -142,21 +180,29 @@ export function RetentionPage({
         title="立即执行清理"
         message={
           policy.moveToTrash
-            ? '确认按当前规则立即清理过期快照？匹配项将移入回收站。'
-            : '确认按当前规则立即清理过期快照？注意当前未勾选“移入回收站”，匹配项将被永久删除。'
+            ? '确认立即执行清理？如果上方规则有未保存改动，将按已保存策略执行，匹配项将移入回收站。'
+            : '确认立即执行清理？注意当前未开启“移入回收站”，匹配项将被永久删除。'
         }
         confirmText="立即执行"
         danger
         onCancel={() => setConfirmRun(false)}
         onConfirm={async () => {
-          const res = await apiFetch<RetentionRunResult>('/api/v1/retention/run', {
-            method: 'POST',
-            body: JSON.stringify({ dryRun: false }),
-          });
-          setPreview(res);
-          setConfirmRun(false);
-          await onRefreshCore();
-          notify('ok', `清理完成，共处理 ${res.candidates.length} 个快照`);
+          try {
+            if (dirty) {
+              await apiFetch('/api/v1/retention', { method: 'PUT', body: JSON.stringify(policy) });
+              setSavedPolicy(policy);
+            }
+            const res = await apiFetch<RetentionRunResult>('/api/v1/retention/run', {
+              method: 'POST',
+              body: JSON.stringify({ dryRun: false }),
+            });
+            setPreview(res);
+            setConfirmRun(false);
+            await onRefreshCore();
+            notify('ok', `清理完成，共处理 ${res.candidates.length} 个快照`);
+          } catch (e: unknown) {
+            notify('err', e instanceof Error ? e.message : '执行失败');
+          }
         }}
       />
     </div>

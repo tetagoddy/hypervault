@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import threading
 import time
+from unittest.mock import patch
 
 import pytest
 
+from hypervault_engine.ipc import EngineController
 from hypervault_engine.passport import (
+    PassportCancelled,
     PassportError,
     PassportSession,
+    QrLoginChallenge,
     build_refresh_cookie_header,
     build_sts_url,
     compute_client_sign,
@@ -87,3 +92,53 @@ def test_encrypted_session_roundtrip(tmp_path):
     tampered[-1] ^= 0xFF
     with pytest.raises(PassportError):
         decrypt_session_blob(bytes(tampered), key)
+
+
+def test_qr_cancel_and_restart_not_blocked(tmp_path):
+    ctrl = EngineController(
+        {
+            "account_id": "acct-test",
+            "data_dir": str(tmp_path / "data"),
+            "backup_root": str(tmp_path / "backups"),
+            "host_ip": "127.0.0.1",
+        }
+    )
+    events = []
+    ctrl.emit = lambda ev, data=None: events.append((ev, data or {}))
+
+    gate = threading.Event()
+    calls = {"n": 0}
+
+    def fake_init(dev_id):
+        calls["n"] += 1
+        return QrLoginChallenge(
+            qr_url=f"https://account.xiaomi.com/qr/{calls['n']}",
+            login_url=f"https://account.xiaomi.com/login/{calls['n']}",
+            long_poll_url="https://account.xiaomi.com/lp",
+            timeout_seconds=60,
+            device_id=dev_id,
+        )
+
+    def fake_wait(challenge, *, cancelled=None, **kwargs):
+        gate.wait(timeout=1.0)
+        if cancelled is not None and cancelled.is_set():
+            raise PassportCancelled("QR login cancelled")
+        raise PassportError("unexpected")
+
+    with patch("hypervault_engine.ipc.init_qr_login", side_effect=fake_init), patch(
+        "hypervault_engine.ipc.wait_for_qr_confirmation", side_effect=fake_wait
+    ):
+        ctrl.handle_command({"cmd": "qr_start"})
+        time.sleep(0.05)
+        ctrl.handle_command({"cmd": "qr_cancel"})
+        ctrl.handle_command({"cmd": "qr_start"})
+        time.sleep(0.05)
+        ctrl.handle_command({"cmd": "qr_cancel"})
+        gate.set()
+        time.sleep(0.05)
+
+    names = [e[0] for e in events]
+    assert "qr_busy" not in names
+    assert "qr_failed" not in names
+    assert names.count("qr_challenge") == 2
+    assert names.count("qr_cancelled") == 2

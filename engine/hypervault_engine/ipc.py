@@ -18,6 +18,7 @@ from .cloud_pki import (
 )
 from .mdns import MdnsAdvertiser
 from .passport import (
+    PassportCancelled,
     PassportError,
     PassportSession,
     generate_device_id,
@@ -66,6 +67,8 @@ class EngineController:
 
         self._out_lock = threading.Lock()
         self._stop = threading.Event()
+        self._qr_lock = threading.Lock()
+        self._qr_gen: int = 0
         self._qr_cancel = threading.Event()
         self._qr_thread: Optional[threading.Thread] = None
 
@@ -168,11 +171,16 @@ class EngineController:
             "peers": self._udp.peer_summaries() if self._udp else [],
         }
 
-    def _qr_worker(self) -> None:
-        self._qr_cancel.clear()
+    def _is_qr_active(self, gen_id: int, cancel_ev: threading.Event) -> bool:
+        with self._qr_lock:
+            return gen_id == self._qr_gen and not cancel_ev.is_set()
+
+    def _qr_worker(self, gen_id: int, cancel_ev: threading.Event) -> None:
         try:
             dev_id = self._session.device_id if self._session else generate_device_id()
             challenge = init_qr_login(dev_id)
+            if not self._is_qr_active(gen_id, cancel_ev):
+                return
             self.emit(
                 "qr_challenge",
                 {
@@ -183,9 +191,11 @@ class EngineController:
             )
             sess = wait_for_qr_confirmation(
                 challenge,
-                cancelled=self._qr_cancel,
-                on_scanned=lambda: self.emit("qr_scanned", {}),
+                cancelled=cancel_ev,
+                on_scanned=lambda: self.emit("qr_scanned", {}) if self._is_qr_active(gen_id, cancel_ev) else None,
             )
+            if not self._is_qr_active(gen_id, cancel_ev):
+                return
             save_encrypted_session(self.session_path, sess, self._master_key)
             self._session = sess
             self.emit("qr_confirmed", sess.to_safe_summary())
@@ -193,23 +203,34 @@ class EngineController:
             self.emit("certs_enrolled", self._identity.to_public_info())
             self._start_network()
             self.emit("status", self.status_dict())
+        except PassportCancelled:
+            return
         except PassportError as exc:
-            self.emit("qr_failed", {"error": str(exc)})
+            if self._is_qr_active(gen_id, cancel_ev):
+                self.emit("qr_failed", {"error": str(exc)})
         except Exception as exc:
-            self.emit("qr_failed", {"error": str(exc)})
+            if self._is_qr_active(gen_id, cancel_ev):
+                self.emit("qr_failed", {"error": str(exc)})
 
     def handle_command(self, cmd: dict) -> None:
         action = str(cmd.get("cmd", ""))
         if action == "status":
             self.emit("status", self.status_dict())
         elif action == "qr_start":
-            if self._qr_thread and self._qr_thread.is_alive():
-                self.emit("qr_busy", {})
-                return
-            self._qr_thread = threading.Thread(target=self._qr_worker, name="hv-qr", daemon=True)
+            with self._qr_lock:
+                self._qr_cancel.set()
+                self._qr_gen += 1
+                gen_id = self._qr_gen
+                cancel_ev = threading.Event()
+                self._qr_cancel = cancel_ev
+            self._qr_thread = threading.Thread(
+                target=self._qr_worker, args=(gen_id, cancel_ev), name=f"hv-qr-{gen_id}", daemon=True
+            )
             self._qr_thread.start()
         elif action == "qr_cancel":
-            self._qr_cancel.set()
+            with self._qr_lock:
+                self._qr_cancel.set()
+                self._qr_gen += 1
             self.emit("qr_cancelled", {})
         elif action == "reload_storage":
             self._storage.update_smb(

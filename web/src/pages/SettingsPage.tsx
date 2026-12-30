@@ -1,19 +1,24 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Bell, Copy, Lock, Monitor, Moon, Send, Settings as SettingsIcon, Sun } from 'lucide-react';
 import { apiFetch, copyToClipboard, SettingsData, ThemePref, WebhookConfig } from '../api';
+import { SegmentedControl } from '../components/SegmentedControl';
+import { Switch } from '../components/Switch';
 
 export function SettingsPage({
   themePref,
   setThemePref,
   onRefreshCore,
+  onAuthChanged,
   notify,
 }: {
   themePref: ThemePref;
   setThemePref: (t: ThemePref) => void;
   onRefreshCore: () => Promise<void>;
+  onAuthChanged: () => Promise<void>;
   notify: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
   const [displayName, setDisplayName] = useState('HyperVault NAS');
+  const [syncAccounts, setSyncAccounts] = useState(true);
   const [cidrs, setCidrs] = useState('');
   const [lowSpaceWarnGb, setLowSpaceWarnGb] = useState(50);
   const [webhook, setWebhook] = useState<WebhookConfig>({
@@ -29,40 +34,56 @@ export function SettingsPage({
   const [password, setPassword] = useState('');
   const [authReq, setAuthReq] = useState(false);
   const [paths, setPaths] = useState({ dataDir: '/data', backupDir: '/backups', runDir: '/run/hypervault' });
+  const [savingGeneral, setSavingGeneral] = useState(false);
   const [testingHook, setTestingHook] = useState(false);
+  const [savingAuth, setSavingAuth] = useState(false);
+  const hookUrlRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    void apiFetch<SettingsData>('/api/v1/settings').then((s) => {
-      setDisplayName(s.displayName);
-      setCidrs((s.allowCidrs || []).join('\n'));
-      setLowSpaceWarnGb(s.lowSpaceWarnGb ?? 50);
-      if (s.webhook) setWebhook(s.webhook);
-      setWebUser(s.webUser || 'admin');
-      setAuthReq(s.authRequired);
-      setPaths({ dataDir: s.dataDir, backupDir: s.backupDir, runDir: s.runDir });
-    });
-  }, []);
+    void apiFetch<SettingsData>('/api/v1/settings')
+      .then((s) => {
+        setDisplayName(s.displayName);
+        setCidrs((s.allowCidrs || []).join('\n'));
+        setLowSpaceWarnGb(s.lowSpaceWarnGb ?? 50);
+        if (s.webhook) setWebhook(s.webhook);
+        setWebUser(s.webUser || 'admin');
+        setAuthReq(s.authRequired);
+        setPaths({ dataDir: s.dataDir, backupDir: s.backupDir, runDir: s.runDir });
+      })
+      .catch((e: unknown) => notify('err', e instanceof Error ? e.message : '加载设置失败'));
+  }, [notify]);
 
   const saveGeneralAndWebhook = async () => {
+    const cidrList = cidrs.split(/\s+/).filter(Boolean);
+    for (const item of cidrList) {
+      if (!item.includes('/') && !/^[\d.:]+$/.test(item)) {
+        notify('err', `CIDR 格式无效：${item}`);
+        return;
+      }
+    }
+    setSavingGeneral(true);
     try {
       await apiFetch('/api/v1/settings', {
         method: 'PUT',
         body: JSON.stringify({
           displayName,
-          allowCidrs: cidrs.split(/\s+/).filter(Boolean),
-          lowSpaceWarnGb: Number(lowSpaceWarnGb) || 0,
+          allowCidrs: cidrList,
+          lowSpaceWarnGb: Math.max(0, Number(lowSpaceWarnGb) || 0),
           webhook,
+          syncDisplayNameToAccounts: syncAccounts,
         }),
       });
       await onRefreshCore();
-      notify('ok', '设置已保存');
+      notify('ok', syncAccounts ? '设置已保存并同步到所有账号' : '设置已保存');
     } catch (e: unknown) {
       notify('err', e instanceof Error ? e.message : '保存失败');
+    } finally {
+      setSavingGeneral(false);
     }
   };
 
   return (
-    <div>
+    <div className="hv-page">
       <div className="page-header">
         <div>
           <h1 className="page-title">系统设置</h1>
@@ -70,27 +91,28 @@ export function SettingsPage({
         </div>
       </div>
 
-      <div className="grid-2" style={{ alignItems: 'start' }}>
+      <div className="grid-2 hv-stagger" style={{ alignItems: 'start' }}>
         <div className="card">
-          <h3 className="card-title"><SettingsIcon size={15} /> 常规与访问控制</h3>
+          <h3 className="card-title"><SettingsIcon size={15} style={{ color: 'var(--accent-text)' }} /> 常规与访问控制</h3>
           <div className="field">
             <label>默认 NAS 广播名称</label>
             <input className="input" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
+            <div style={{ marginTop: 10 }}>
+              <Switch checked={syncAccounts} onChange={setSyncAccounts} label="保存时同步更新已创建账号的广播名" />
+            </div>
           </div>
 
           <div className="field">
             <label>界面外观</label>
-            <div className="segmented">
-              <button type="button" className={themePref === 'system' ? 'active' : ''} onClick={() => setThemePref('system')}>
-                <Monitor size={12} style={{ verticalAlign: -1, marginRight: 4 }} />跟随系统
-              </button>
-              <button type="button" className={themePref === 'light' ? 'active' : ''} onClick={() => setThemePref('light')}>
-                <Sun size={12} style={{ verticalAlign: -1, marginRight: 4 }} />浅色
-              </button>
-              <button type="button" className={themePref === 'dark' ? 'active' : ''} onClick={() => setThemePref('dark')}>
-                <Moon size={12} style={{ verticalAlign: -1, marginRight: 4 }} />深色
-              </button>
-            </div>
+            <SegmentedControl
+              value={themePref}
+              options={[
+                { value: 'system', label: <><Monitor size={12} /> 跟随系统</> },
+                { value: 'light', label: <><Sun size={12} /> 浅色</> },
+                { value: 'dark', label: <><Moon size={12} /> 深色</> },
+              ]}
+              onChange={setThemePref}
+            />
           </div>
 
           <div className="field">
@@ -109,23 +131,20 @@ export function SettingsPage({
             <textarea className="textarea mono" rows={4} value={cidrs} onChange={(e) => setCidrs(e.target.value)} />
           </div>
 
-          <button className="btn btn-primary" onClick={() => void saveGeneralAndWebhook()}>
-            保存常规设置
+          <button className="btn btn-primary" disabled={savingGeneral} onClick={() => void saveGeneralAndWebhook()}>
+            {savingGeneral ? '保存中...' : '保存常规设置'}
           </button>
         </div>
 
         <div style={{ display: 'grid', gap: 16 }}>
           {/* Webhook Notification */}
           <div className="card">
-            <h3 className="card-title"><Bell size={15} /> 事件通知（Webhook）</h3>
-            <label className="row" style={{ marginBottom: 14, cursor: 'pointer', fontWeight: 500 }}>
-              <input
-                type="checkbox"
-                checked={webhook.enabled}
-                onChange={(e) => setWebhook({ ...webhook, enabled: e.target.checked })}
-              />
-              <span>启用消息推送</span>
-            </label>
+            <div className="row-between" style={{ marginBottom: 14 }}>
+              <h3 className="card-title" style={{ margin: 0 }}>
+                <Bell size={15} style={{ color: 'var(--accent-text)' }} /> 事件通知（Webhook）
+              </h3>
+              <Switch checked={webhook.enabled} onChange={(enabled) => setWebhook({ ...webhook, enabled })} />
+            </div>
 
             <div className="grid-2" style={{ gap: 10 }}>
               <div className="field">
@@ -146,6 +165,7 @@ export function SettingsPage({
               <div className="field">
                 <label>推送地址 (URL)</label>
                 <input
+                  ref={hookUrlRef}
                   className="input mono"
                   placeholder="https://..."
                   value={webhook.url}
@@ -154,41 +174,25 @@ export function SettingsPage({
               </div>
             </div>
 
-            <div className="row" style={{ marginBottom: 14, gap: 14 }}>
-              <label className="row" style={{ cursor: 'pointer', fontSize: 13 }}>
-                <input
-                  type="checkbox"
-                  checked={webhook.onBackupDone}
-                  onChange={(e) => setWebhook({ ...webhook, onBackupDone: e.target.checked })}
-                />
-                <span>备份完成</span>
-              </label>
-              <label className="row" style={{ cursor: 'pointer', fontSize: 13 }}>
-                <input
-                  type="checkbox"
-                  checked={webhook.onRetentionRun}
-                  onChange={(e) => setWebhook({ ...webhook, onRetentionRun: e.target.checked })}
-                />
-                <span>定时清理</span>
-              </label>
-              <label className="row" style={{ cursor: 'pointer', fontSize: 13 }}>
-                <input
-                  type="checkbox"
-                  checked={webhook.onLowSpace}
-                  onChange={(e) => setWebhook({ ...webhook, onLowSpace: e.target.checked })}
-                />
-                <span>空间不足</span>
-              </label>
+            <div className="row" style={{ marginBottom: 16, gap: 16 }}>
+              <Switch checked={webhook.onBackupDone} onChange={(v) => setWebhook({ ...webhook, onBackupDone: v })} label="备份完成" />
+              <Switch checked={webhook.onRetentionRun} onChange={(v) => setWebhook({ ...webhook, onRetentionRun: v })} label="定时清理" />
+              <Switch checked={webhook.onLowSpace} onChange={(v) => setWebhook({ ...webhook, onLowSpace: v })} label="空间不足" />
             </div>
 
             <div className="row">
-              <button className="btn btn-primary btn-sm" onClick={() => void saveGeneralAndWebhook()}>
+              <button className="btn btn-primary btn-sm" disabled={savingGeneral} onClick={() => void saveGeneralAndWebhook()}>
                 保存推送配置
               </button>
               <button
                 className="btn btn-sm"
-                disabled={testingHook || !webhook.url.trim()}
+                disabled={testingHook}
                 onClick={async () => {
+                  if (!webhook.url.trim()) {
+                    hookUrlRef.current?.focus();
+                    notify('info', '请先填写推送地址');
+                    return;
+                  }
                   setTestingHook(true);
                   try {
                     await apiFetch('/api/v1/settings/webhook/test', {
@@ -210,11 +214,12 @@ export function SettingsPage({
 
           {/* Auth & Paths */}
           <div className="card">
-            <h3 className="card-title"><Lock size={15} /> Web 登录保护</h3>
-            <label className="row" style={{ marginBottom: 14, cursor: 'pointer', fontWeight: 500 }}>
-              <input type="checkbox" checked={authReq} onChange={(e) => setAuthReq(e.target.checked)} />
-              <span>访问界面需要输入密码</span>
-            </label>
+            <div className="row-between" style={{ marginBottom: 14 }}>
+              <h3 className="card-title" style={{ margin: 0 }}>
+                <Lock size={15} style={{ color: 'var(--accent-text)' }} /> Web 登录保护
+              </h3>
+              <Switch checked={authReq} onChange={setAuthReq} />
+            </div>
             <div className="grid-2" style={{ gap: 10 }}>
               <div className="field">
                 <label>用户名</label>
@@ -233,20 +238,29 @@ export function SettingsPage({
             </div>
             <button
               className="btn btn-primary btn-sm"
+              disabled={savingAuth}
               onClick={async () => {
+                if (authReq && password.length < 6) {
+                  notify('err', '开启保护时请输入至少 6 位密码');
+                  return;
+                }
+                setSavingAuth(true);
                 try {
                   await apiFetch('/api/v1/settings/password', {
                     method: 'POST',
                     body: JSON.stringify({ username: webUser, password, authRequired: authReq }),
                   });
                   setPassword('');
+                  await onAuthChanged();
                   notify('ok', authReq ? '已开启密码保护' : '已关闭密码保护');
                 } catch (e: unknown) {
                   notify('err', e instanceof Error ? e.message : '更新失败');
+                } finally {
+                  setSavingAuth(false);
                 }
               }}
             >
-              更新安全设置
+              {savingAuth ? '更新中...' : '更新安全设置'}
             </button>
 
             <div style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--border)', display: 'grid', gap: 5, fontSize: 12 }}>
@@ -259,7 +273,7 @@ export function SettingsPage({
                   <span className="stat-sub">{k}</span>
                   <button
                     className="btn-ghost btn-sm mono"
-                    style={{ padding: '2px 6px', fontSize: 11.5 }}
+                    style={{ padding: '2px 8px', fontSize: 11.5, borderRadius: 999 }}
                     onClick={async () => {
                       const ok = await copyToClipboard(v);
                       notify(ok ? 'ok' : 'err', ok ? `已复制 ${v}` : '复制失败');

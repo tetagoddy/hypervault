@@ -790,14 +790,19 @@ func (s *Server) handleUpdateRetention(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRunRetention(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		DryRun bool `json:"dryRun"`
+		DryRun bool                    `json:"dryRun"`
+		Policy *config.RetentionPolicy `json:"policy"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		req.DryRun = true
 	}
+	pol := s.cfg.GetSettings().Retention
+	if req.DryRun && req.Policy != nil {
+		pol = *req.Policy
+	}
 	res := retention.Execute(
 		s.allSnapshots(),
-		s.cfg.GetSettings().Retention,
+		pol,
 		req.DryRun,
 		s.accounts.AccountBackupDir,
 		s.fuse.IsSourceActive,
@@ -1071,10 +1076,11 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		DisplayName    string                `json:"displayName"`
-		AllowCIDRs     []string              `json:"allowCidrs"`
-		LowSpaceWarnGB *int                  `json:"lowSpaceWarnGb"`
-		Webhook        *config.WebhookConfig `json:"webhook"`
+		DisplayName               string                `json:"displayName"`
+		AllowCIDRs                []string              `json:"allowCidrs"`
+		LowSpaceWarnGB            *int                  `json:"lowSpaceWarnGb"`
+		Webhook                   *config.WebhookConfig `json:"webhook"`
+		SyncDisplayNameToAccounts bool                  `json:"syncDisplayNameToAccounts"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -1084,9 +1090,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "lowSpaceWarnGb must be >= 0"})
 		return
 	}
+	cleanName := strings.TrimSpace(req.DisplayName)
 	if err := s.cfg.UpdateSettings(func(st *config.Settings) {
-		if strings.TrimSpace(req.DisplayName) != "" {
-			st.DisplayName = strings.TrimSpace(req.DisplayName)
+		if cleanName != "" {
+			st.DisplayName = cleanName
 		}
 		if len(req.AllowCIDRs) > 0 {
 			st.AllowCIDRs = req.AllowCIDRs
@@ -1105,6 +1112,11 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	if req.SyncDisplayNameToAccounts && cleanName != "" {
+		for _, acct := range s.accounts.List() {
+			_, _ = s.accounts.Update(acct.ID, nil, &cleanName, nil, nil)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

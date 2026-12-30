@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 import { formatBytes, VerifyReport } from '../api';
+import { SegmentedControl } from './SegmentedControl';
+import { Switch } from './Switch';
 
 export function VerifyModal({
   open,
@@ -40,7 +42,7 @@ export function VerifyModal({
       <div className="modal" style={{ maxWidth: 780 }} onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
         <div className="row-between" style={{ marginBottom: 12 }}>
           <div>
-            <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>完整性校验 — {title}</h3>
+            <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>完整性校验 — {title}</h3>
             <div className="stat-sub" style={{ marginTop: 2 }}>
               {checkMd5 ? '深度 MD5 模式：流式读取并核对全部分片摘要' : '快速模式：核对分片连续性与声明大小'}
             </div>
@@ -50,22 +52,20 @@ export function VerifyModal({
           </button>
         </div>
 
-        <div className="row-between" style={{ marginBottom: 12 }}>
-          <div className="segmented">
-            <button className={!checkMd5 ? 'active' : ''} disabled={loading} onClick={() => onToggleMode(false)}>
-              快速校验
-            </button>
-            <button className={checkMd5 ? 'active' : ''} disabled={loading} onClick={() => onToggleMode(true)}>
-              深度 MD5
-            </button>
-          </div>
-          <div className="row">
-            <label className="row" style={{ fontSize: 12.5, cursor: 'pointer' }}>
-              <input type="checkbox" checked={onlyFailed} onChange={(e) => setOnlyFailed(e.target.checked)} />
-              <span>仅看异常项</span>
-            </label>
+        <div className="row-between" style={{ marginBottom: 14 }}>
+          <SegmentedControl
+            disabled={loading}
+            value={checkMd5 ? 'md5' : 'quick'}
+            options={[
+              { value: 'quick', label: '快速校验' },
+              { value: 'md5', label: '深度 MD5' },
+            ]}
+            onChange={(v) => onToggleMode(v === 'md5')}
+          />
+          <div className="row" style={{ gap: 14 }}>
+            <Switch checked={onlyFailed} onChange={setOnlyFailed} label="仅看异常项" />
             <button className="btn btn-sm" disabled={loading} onClick={() => onToggleMode(checkMd5)}>
-              <RefreshCw size={12} /> 重新校验
+              <RefreshCw size={12} className={loading ? 'hv-spin' : ''} /> 重新校验
             </button>
           </div>
         </div>
@@ -82,7 +82,7 @@ export function VerifyModal({
                 通过 {report.passedItems} / 共 {report.totalItems} 项 · 总计 {formatBytes(report.totalBytes)}
               </span>
             </div>
-            <div className="table-wrap" style={{ border: '1px solid var(--border)', borderRadius: 8, maxHeight: 360, overflowY: 'auto' }}>
+            <div className="table-wrap" style={{ border: '1px solid var(--border)', borderRadius: 16, maxHeight: 360, overflowY: 'auto' }}>
               <table>
                 <thead>
                   <tr>

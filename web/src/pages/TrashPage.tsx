@@ -11,13 +11,22 @@ export function TrashPage({
   notify: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
   const [items, setItems] = useState<TrashItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmEmpty, setConfirmEmpty] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<TrashItem | null>(null);
 
   const load = useCallback(async () => {
-    const res = await apiFetch<{ items: TrashItem[] }>('/api/v1/trash');
-    setItems(res.items || []);
-  }, []);
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ items: TrashItem[] }>('/api/v1/trash');
+      setItems(res.items || []);
+    } catch (e: unknown) {
+      notify('err', e instanceof Error ? e.message : '加载回收站失败');
+    } finally {
+      setLoading(false);
+    }
+  }, [notify]);
 
   useEffect(() => {
     void load();
@@ -26,7 +35,7 @@ export function TrashPage({
   const totalBytes = items.reduce((acc, it) => acc + it.sizeBytes, 0);
 
   return (
-    <div>
+    <div className="hv-page">
       <div className="page-header">
         <div>
           <h1 className="page-title">回收站</h1>
@@ -42,7 +51,9 @@ export function TrashPage({
       </div>
 
       <div className="card">
-        {items.length === 0 ? (
+        {loading ? (
+          <div className="empty-state">加载中...</div>
+        ) : items.length === 0 ? (
           <div className="empty-state">回收站为空。</div>
         ) : (
           <div className="table-wrap">
@@ -59,7 +70,7 @@ export function TrashPage({
               <tbody>
                 {items.map((it) => (
                   <tr key={it.id}>
-                    <td style={{ fontWeight: 500 }}>{it.deviceName}</td>
+                    <td style={{ fontWeight: 600 }}>{it.deviceName}</td>
                     <td className="mono">{it.snapshotName}</td>
                     <td className="num">{formatBytes(it.sizeBytes)}</td>
                     <td className="stat-sub" title={formatExactTime(it.deletedAt)}>{formatRelativeTime(it.deletedAt)}</td>
@@ -67,7 +78,9 @@ export function TrashPage({
                       <div className="row" style={{ justifyContent: 'flex-end' }}>
                         <button
                           className="btn btn-sm"
+                          disabled={busyId === it.id}
                           onClick={async () => {
+                            setBusyId(it.id);
                             try {
                               await apiFetch('/api/v1/trash/restore', {
                                 method: 'POST',
@@ -78,12 +91,14 @@ export function TrashPage({
                               notify('ok', `已还原 ${it.snapshotName}`);
                             } catch (e: unknown) {
                               notify('err', e instanceof Error ? e.message : '还原失败');
+                            } finally {
+                              setBusyId(null);
                             }
                           }}
                         >
                           <RotateCcw size={13} /> 还原
                         </button>
-                        <button className="btn btn-danger btn-sm" onClick={() => setConfirmDelete(it)}>
+                        <button className="btn btn-danger btn-sm" disabled={busyId === it.id} onClick={() => setConfirmDelete(it)}>
                           彻底删除
                         </button>
                       </div>
@@ -104,11 +119,15 @@ export function TrashPage({
         danger
         onCancel={() => setConfirmEmpty(false)}
         onConfirm={async () => {
-          await apiFetch('/api/v1/trash/empty', { method: 'POST' });
-          setConfirmEmpty(false);
-          await load();
-          await onRefreshCore();
-          notify('ok', '回收站已清空');
+          try {
+            await apiFetch('/api/v1/trash/empty', { method: 'POST' });
+            setConfirmEmpty(false);
+            await load();
+            await onRefreshCore();
+            notify('ok', '回收站已清空');
+          } catch (e: unknown) {
+            notify('err', e instanceof Error ? e.message : '清空失败');
+          }
         }}
       />
 
@@ -121,14 +140,18 @@ export function TrashPage({
         onCancel={() => setConfirmDelete(null)}
         onConfirm={async () => {
           if (!confirmDelete) return;
-          await apiFetch(
-            `/api/v1/trash/item?accountId=${encodeURIComponent(confirmDelete.accountId)}&trashId=${encodeURIComponent(confirmDelete.id)}`,
-            { method: 'DELETE' },
-          );
-          setConfirmDelete(null);
-          await load();
-          await onRefreshCore();
-          notify('ok', '已永久删除');
+          try {
+            await apiFetch(
+              `/api/v1/trash/item?accountId=${encodeURIComponent(confirmDelete.accountId)}&trashId=${encodeURIComponent(confirmDelete.id)}`,
+              { method: 'DELETE' },
+            );
+            setConfirmDelete(null);
+            await load();
+            await onRefreshCore();
+            notify('ok', '已永久删除');
+          } catch (e: unknown) {
+            notify('err', e instanceof Error ? e.message : '删除失败');
+          }
         }}
       />
     </div>

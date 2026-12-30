@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Archive, CheckCircle2, FolderOpen, Lock, Search, Square, Trash2, Unlock } from 'lucide-react';
 import {
   AccountView,
@@ -15,6 +15,7 @@ import {
 import { ConfirmModal } from '../components/ConfirmModal';
 import { FileBrowserModal } from '../components/FileBrowserModal';
 import { RestoreModal } from '../components/RestoreModal';
+import { SegmentedControl } from '../components/SegmentedControl';
 import { SnapshotDrawer } from '../components/SnapshotDrawer';
 import { VerifyModal } from '../components/VerifyModal';
 
@@ -23,6 +24,7 @@ export function BackupsPage({
   snapshots,
   restores,
   overview,
+  initialAccountFilter,
   selectedSnapshot,
   onSelectSnapshot,
   onRefresh,
@@ -32,12 +34,13 @@ export function BackupsPage({
   snapshots: Snapshot[];
   restores: RestoreTask[];
   overview: Overview | null;
+  initialAccountFilter: string;
   selectedSnapshot: Snapshot | null;
   onSelectSnapshot: (s: Snapshot | null) => void;
   onRefresh: () => Promise<void>;
   notify: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
-  const [filterAcct, setFilterAcct] = useState('');
+  const [filterAcct, setFilterAcct] = useState(initialAccountFilter);
   const [filterKind, setFilterKind] = useState<'all' | 'full' | 'app' | 'album'>('all');
   const [query, setQuery] = useState('');
   const [sortBy, setSortBy] = useState<'time' | 'size' | 'pinned'>('time');
@@ -50,6 +53,10 @@ export function BackupsPage({
   const [browseCtx, setBrowseCtx] = useState<{ accountId: string; rootRel: string; title: string } | null>(null);
   const [restoreTarget, setRestoreTarget] = useState<Snapshot | null>(null);
   const [trashTarget, setTrashTarget] = useState<Snapshot | null>(null);
+
+  useEffect(() => {
+    setFilterAcct(initialAccountFilter);
+  }, [initialAccountFilter]);
 
   const fuseAvailable = overview?.fuseAvailable ?? false;
 
@@ -108,14 +115,14 @@ export function BackupsPage({
   };
 
   return (
-    <div>
+    <div className="hv-page">
       <div className="page-header">
         <div>
           <h1 className="page-title">备份快照</h1>
           <p className="page-desc">
             {fuseAvailable
-              ? '支持在线文件预览、分片完整性校验、ZIP 打包与只读跨设备还原。'
-              : '支持在线文件预览、分片完整性校验与流式 ZIP 打包下载。'}
+              ? '点击任意快照可查看应用清单、锁定防误删、浏览文件或挂载跨设备还原。'
+              : '点击任意快照可查看应用清单、锁定防误删、在线预览与下载 ZIP。'}
           </p>
         </div>
       </div>
@@ -134,8 +141,8 @@ export function BackupsPage({
                 key={t.taskId}
                 className="row-between"
                 style={{
-                  padding: '9px 12px',
-                  borderRadius: 8,
+                  padding: '10px 14px',
+                  borderRadius: 14,
                   background: 'var(--bg-subtle)',
                   fontSize: 13,
                 }}
@@ -160,34 +167,38 @@ export function BackupsPage({
         <div className="row-between">
           <div className="row">
             <div style={{ position: 'relative', width: 220 }}>
-              <Search size={13} style={{ position: 'absolute', left: 10, top: 10, color: 'var(--muted)' }} />
+              <Search size={13} style={{ position: 'absolute', left: 12, top: 11, color: 'var(--muted)' }} />
               <input
                 className="input"
-                style={{ paddingLeft: 30, paddingTop: 6, paddingBottom: 6, fontSize: 12.5 }}
+                style={{ paddingLeft: 32, paddingTop: 7, paddingBottom: 7, fontSize: 12.5 }}
                 placeholder="搜索设备、快照名或备注..."
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
             </div>
 
-            <div className="segmented">
-              <button className={filterKind === 'all' ? 'active' : ''} onClick={() => setFilterKind('all')}>全部</button>
-              <button className={filterKind === 'full' ? 'active' : ''} onClick={() => setFilterKind('full')}>整机</button>
-              <button className={filterKind === 'app' ? 'active' : ''} onClick={() => setFilterKind('app')}>应用</button>
-              <button className={filterKind === 'album' ? 'active' : ''} onClick={() => setFilterKind('album')}>相册</button>
-            </div>
+            <SegmentedControl
+              value={filterKind}
+              options={[
+                { value: 'all', label: '全部' },
+                { value: 'full', label: '整机' },
+                { value: 'app', label: '应用' },
+                { value: 'album', label: '相册' },
+              ]}
+              onChange={setFilterKind}
+            />
           </div>
 
           <div className="row">
-            {accounts.length > 1 && (
-              <select className="select" style={{ width: 150, padding: '6px 10px', fontSize: 12.5 }} value={filterAcct} onChange={(e) => setFilterAcct(e.target.value)}>
+            {accounts.length > 0 && (
+              <select className="select" style={{ width: 150, padding: '7px 12px', fontSize: 12.5 }} value={filterAcct} onChange={(e) => setFilterAcct(e.target.value)}>
                 <option value="">全部账号</option>
                 {accounts.map((a) => (
                   <option key={a.id} value={a.id}>{a.label}</option>
                 ))}
               </select>
             )}
-            <select className="select" style={{ width: 130, padding: '6px 10px', fontSize: 12.5 }} value={sortBy} onChange={(e) => setSortBy(e.target.value as 'time' | 'size' | 'pinned')}>
+            <select className="select" style={{ width: 130, padding: '7px 12px', fontSize: 12.5 }} value={sortBy} onChange={(e) => setSortBy(e.target.value as 'time' | 'size' | 'pinned')}>
               <option value="time">按时间最新</option>
               <option value="size">按体积最大</option>
               <option value="pinned">已锁定优先</option>
@@ -198,7 +209,11 @@ export function BackupsPage({
 
       <div className="card">
         {filtered.length === 0 ? (
-          <div className="empty-state">未找到符合条件的备份快照。</div>
+          <div className="empty-state">
+            {snapshots.length === 0
+              ? '还没有备份快照，用小米手机在「智能存储」发起一次备份后会自动出现在这里。'
+              : '没有符合筛选条件的快照，可尝试清空搜索框或切换分类。'}
+          </div>
         ) : (
           <div className="table-wrap">
             <table>
@@ -262,6 +277,7 @@ export function BackupsPage({
                         <a
                           className="btn btn-sm"
                           href={`/api/v1/backups/zip?accountId=${encodeURIComponent(s.accountId)}&path=${encodeURIComponent(relSnapshotPath(s))}`}
+                          onClick={() => notify('info', '正在准备流式 ZIP 下载...')}
                         >
                           <Archive size={12} /> ZIP
                         </a>

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Archive, ArrowLeft, Download, Eye, FileText, Folder, Image as ImageIcon, Search, X } from 'lucide-react';
+import { Archive, ArrowLeft, Download, Eye, FileText, Folder, Image as ImageIcon, RefreshCw, Search, X } from 'lucide-react';
 import { apiFetch, FileEntry, formatBytes, formatRelativeTime } from '../api';
 
 const IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
@@ -27,6 +27,7 @@ export function FileBrowserModal({
   const [currentRel, setCurrentRel] = useState('');
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
+  const [dirError, setDirError] = useState('');
   const [query, setQuery] = useState('');
   const [previewFile, setPreviewFile] = useState<FileEntry | null>(null);
   const [previewText, setPreviewText] = useState<string>('');
@@ -34,6 +35,7 @@ export function FileBrowserModal({
 
   const loadDir = async (accountId: string, rel: string) => {
     setLoading(true);
+    setDirError('');
     try {
       const res = await apiFetch<{ entries: FileEntry[] }>(
         `/api/v1/backups/files?accountId=${encodeURIComponent(accountId)}&path=${encodeURIComponent(rel)}`,
@@ -41,6 +43,8 @@ export function FileBrowserModal({
       setEntries(res.entries || []);
       setCurrentRel(rel);
       setQuery('');
+    } catch (e: unknown) {
+      setDirError(e instanceof Error ? e.message : '目录读取失败');
     } finally {
       setLoading(false);
     }
@@ -79,8 +83,7 @@ export function FileBrowserModal({
         if (!res.ok) {
           throw new Error(`预览失败 (${res.status})`);
         }
-        const txt = await res.text();
-        setPreviewText(txt);
+        setPreviewText(await res.text());
       } catch (e: unknown) {
         setPreviewErr(e instanceof Error ? e.message : '预览失败');
       }
@@ -98,11 +101,11 @@ export function FileBrowserModal({
       <div className="modal" style={{ maxWidth: 960 }} onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
         <div className="row-between" style={{ marginBottom: 12 }}>
           <div>
-            <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>文件浏览 — {context.title}</h3>
+            <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>文件浏览 — {context.title}</h3>
             <div className="row" style={{ marginTop: 4, gap: 4, fontSize: 12, color: 'var(--muted)' }}>
               <button
                 className="btn-ghost btn-sm"
-                style={{ padding: '2px 6px' }}
+                style={{ padding: '2px 8px', borderRadius: 999 }}
                 onClick={() => void loadDir(context.accountId, context.rootRel)}
               >
                 根目录
@@ -114,7 +117,7 @@ export function FileBrowserModal({
                     <span>/</span>
                     <button
                       className="btn-ghost btn-sm"
-                      style={{ padding: '2px 6px' }}
+                      style={{ padding: '2px 8px', borderRadius: 999 }}
                       onClick={() => void loadDir(context.accountId, target)}
                     >
                       {part}
@@ -150,10 +153,10 @@ export function FileBrowserModal({
 
         <div className="row" style={{ marginBottom: 10 }}>
           <div style={{ position: 'relative', flex: 1, maxWidth: 280 }}>
-            <Search size={13} style={{ position: 'absolute', left: 10, top: 10, color: 'var(--muted)' }} />
+            <Search size={13} style={{ position: 'absolute', left: 12, top: 11, color: 'var(--muted)' }} />
             <input
               className="input"
-              style={{ paddingLeft: 30, paddingTop: 6, paddingBottom: 6, fontSize: 12.5 }}
+              style={{ paddingLeft: 32, paddingTop: 7, paddingBottom: 7, fontSize: 12.5 }}
               placeholder="筛选当前目录文件名..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -163,9 +166,16 @@ export function FileBrowserModal({
         </div>
 
         <div className="browser-grid">
-          <div className="table-wrap" style={{ border: '1px solid var(--border)', borderRadius: 8, maxHeight: 420, overflowY: 'auto' }}>
+          <div className="table-wrap" style={{ border: '1px solid var(--border)', borderRadius: 16, maxHeight: 420, overflowY: 'auto' }}>
             {loading ? (
               <div className="empty-state">加载中...</div>
+            ) : dirError ? (
+              <div className="empty-state">
+                <div style={{ color: 'var(--danger)', marginBottom: 10 }}>{dirError}</div>
+                <button className="btn btn-sm" onClick={() => void loadDir(context.accountId, currentRel || context.rootRel)}>
+                  <RefreshCw size={12} /> 重试
+                </button>
+              </div>
             ) : filtered.length === 0 ? (
               <div className="empty-state">目录为空或无匹配项。</div>
             ) : (
@@ -182,23 +192,26 @@ export function FileBrowserModal({
                   {filtered.map((f) => {
                     const pKind = !f.isDir ? isPreviewable(f.name) : null;
                     return (
-                      <tr key={f.relPath}>
+                      <tr
+                        key={f.relPath}
+                        className={f.isDir || pKind ? 'clickable' : ''}
+                        onClick={() => {
+                          if (f.isDir) void loadDir(context.accountId, f.relPath);
+                          else if (pKind) void openPreview(f);
+                        }}
+                      >
                         <td>
                           {f.isDir ? (
-                            <button
-                              className="btn-ghost btn-sm"
-                              style={{ padding: '2px 6px', fontWeight: 500 }}
-                              onClick={() => void loadDir(context.accountId, f.relPath)}
-                            >
-                              <Folder size={14} style={{ color: 'var(--accent-text)' }} />
+                            <span className="row" style={{ gap: 7, fontWeight: 500 }}>
+                              <Folder size={15} style={{ color: 'var(--accent-text)', flexShrink: 0 }} />
                               <span>{f.name}</span>
-                            </button>
+                            </span>
                           ) : (
-                            <span className="row" style={{ gap: 6 }}>
+                            <span className="row" style={{ gap: 7 }}>
                               {pKind === 'image' ? (
-                                <ImageIcon size={14} style={{ color: 'var(--accent-text)', flexShrink: 0 }} />
+                                <ImageIcon size={15} style={{ color: 'var(--accent-text)', flexShrink: 0 }} />
                               ) : (
-                                <FileText size={14} style={{ color: 'var(--muted)', flexShrink: 0 }} />
+                                <FileText size={15} style={{ color: 'var(--muted)', flexShrink: 0 }} />
                               )}
                               <span className="mono" style={{ fontSize: 12.5, wordBreak: 'break-all' }}>{f.name}</span>
                             </span>
@@ -206,7 +219,7 @@ export function FileBrowserModal({
                         </td>
                         <td className="num stat-sub">{f.isDir ? '—' : formatBytes(f.size)}</td>
                         <td className="stat-sub">{formatRelativeTime(f.modTime)}</td>
-                        <td style={{ textAlign: 'right' }}>
+                        <td style={{ textAlign: 'right' }} onClick={(e) => e.stopPropagation()}>
                           <div className="row" style={{ justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
                             {pKind && (
                               <button className="btn btn-sm" onClick={() => void openPreview(f)}>
@@ -240,14 +253,14 @@ export function FileBrowserModal({
 
           <div className="preview-pane">
             <div className="row-between" style={{ marginBottom: 8 }}>
-              <span style={{ fontSize: 12.5, fontWeight: 600 }}>文件预览</span>
+              <span style={{ fontSize: 13, fontWeight: 600 }}>文件预览</span>
               {previewFile && (
                 <span className="mono stat-sub" style={{ fontSize: 11 }}>{formatBytes(previewFile.size)}</span>
               )}
             </div>
             {!previewFile ? (
               <div className="empty-state" style={{ margin: 'auto', padding: 16 }}>
-                点击照片或 XML/文本文件旁的「预览」按钮即可在此直接查看。
+                点击照片或 XML / 文本文件即可在此直接预览。
               </div>
             ) : previewKind === 'image' ? (
               <img

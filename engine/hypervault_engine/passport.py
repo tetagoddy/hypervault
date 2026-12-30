@@ -39,6 +39,10 @@ class PassportError(RuntimeError):
     """Sanitized error from the Xiaomi Passport authentication flow."""
 
 
+class PassportCancelled(PassportError):
+    """Raised when the user cancels an active QR login."""
+
+
 @dataclass
 class PassportSession:
     user_id: str
@@ -268,7 +272,7 @@ def wait_for_qr_confirmation(
     *,
     session: Optional[requests.Session] = None,
     cancelled: Optional[threading.Event] = None,
-    poll_timeout: float = 25.0,
+    poll_timeout: float = 4.0,
     on_scanned: Optional[Callable[[], None]] = None,
 ) -> PassportSession:
     sess = session or _new_session(challenge.device_id)
@@ -277,15 +281,20 @@ def wait_for_qr_confirmation(
 
     while time.monotonic() < deadline:
         if cancelled is not None and cancelled.is_set():
-            raise PassportError("QR login cancelled")
+            raise PassportCancelled("QR login cancelled")
         remaining = max(1.0, min(poll_timeout, deadline - time.monotonic()))
         try:
-            resp = sess.get(challenge.long_poll_url, timeout=(10.0, remaining))
+            resp = sess.get(challenge.long_poll_url, timeout=(6.0, remaining))
             resp.raise_for_status()
         except requests.ReadTimeout:
             continue
         except requests.RequestException as exc:
+            if cancelled is not None and cancelled.is_set():
+                raise PassportCancelled("QR login cancelled") from exc
             raise PassportError("network error during QR long-poll") from exc
+
+        if cancelled is not None and cancelled.is_set():
+            raise PassportCancelled("QR login cancelled")
 
         payload = parse_passport_json(resp.text)
         code = int(payload.get("code", 0) or 0)

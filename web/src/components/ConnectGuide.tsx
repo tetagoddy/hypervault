@@ -9,6 +9,7 @@ export function ConnectGuide({
   hostIp,
   kcpPortBase,
   onNavigate,
+  onQuickCreateAndQR,
   notify,
 }: {
   hasAccount: boolean;
@@ -17,6 +18,7 @@ export function ConnectGuide({
   hostIp: string;
   kcpPortBase: number;
   onNavigate: (p: Page) => void;
+  onQuickCreateAndQR: () => void;
   notify: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
   const ready = hasAccount && hasAuthenticated && hasSnapshots;
@@ -32,7 +34,7 @@ export function ConnectGuide({
       <div className="card card-compact row-between" style={{ marginBottom: 16 }}>
         <div className="row">
           <Smartphone size={16} style={{ color: 'var(--accent-text)' }} />
-          <span style={{ fontSize: 13 }}>手机连接指南：在小米手机「设置 → 我的设备 → 备份与恢复 → 智能存储」中选择当前 NAS。</span>
+          <span style={{ fontSize: 13 }}>手机连接提示：进入手机「设置 → 我的设备 → 备份与恢复 → 智能存储」即可选择此 NAS。</span>
         </div>
         <button className="btn btn-ghost btn-sm" onClick={() => setExpanded(true)}>
           查看步骤 <ChevronDown size={14} />
@@ -46,7 +48,7 @@ export function ConnectGuide({
       <div className="row-between" style={{ marginBottom: 12 }}>
         <div className="row">
           <Smartphone size={16} style={{ color: 'var(--accent-text)' }} />
-          <h3 className="card-title" style={{ margin: 0 }}>手机连接步骤</h3>
+          <h3 className="card-title" style={{ margin: 0 }}>手机连接引导</h3>
         </div>
         <div className="row">
           <button className="btn btn-sm" onClick={handleCopyIp}>
@@ -61,41 +63,53 @@ export function ConnectGuide({
       </div>
 
       <div className="grid-3">
-        <div style={{ padding: 12, borderRadius: 8, background: 'var(--bg-subtle)' }}>
+        <div style={{ padding: 14, borderRadius: 16, background: 'var(--bg-subtle)' }}>
           <div className="row" style={{ marginBottom: 6 }}>
-            <span className={`badge ${hasAuthenticated ? 'badge-ok' : 'badge-neutral'}`}>
+            <span className={`badge ${hasAuthenticated ? 'badge-ok' : 'badge-accent'}`}>
               {hasAuthenticated ? <CheckCircle2 size={12} /> : '1'}
             </span>
-            <strong style={{ fontSize: 13 }}>绑定小米账号</strong>
+            <strong style={{ fontSize: 13.5 }}>绑定小米账号</strong>
           </div>
-          <p className="stat-sub" style={{ margin: '0 0 8px' }}>
-            在「账号管理」新建槽位，使用与手机相同的小米账号扫码授权。
+          <p className="stat-sub" style={{ margin: '0 0 10px' }}>
+            使用与手机相同的小米账号扫码授权，系统会自动签发设备互联证书。
           </p>
           {!hasAuthenticated && (
-            <button className="btn btn-primary btn-sm" onClick={() => onNavigate('accounts')}>
-              前往绑定
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={() => {
+                if (!hasAccount) {
+                  onQuickCreateAndQR();
+                } else {
+                  onNavigate('accounts');
+                }
+              }}
+            >
+              {hasAccount ? '去扫码绑定' : '创建账号并扫码'}
             </button>
           )}
         </div>
 
-        <div style={{ padding: 12, borderRadius: 8, background: 'var(--bg-subtle)' }}>
+        <div style={{ padding: 14, borderRadius: 16, background: 'var(--bg-subtle)' }}>
           <div className="row" style={{ marginBottom: 6 }}>
             <span className="badge badge-neutral">2</span>
-            <strong style={{ fontSize: 13 }}>开启手机智能存储</strong>
+            <strong style={{ fontSize: 13.5 }}>开启手机智能存储</strong>
           </div>
           <p className="stat-sub" style={{ margin: 0 }}>
-            确保手机与 NAS 在同一局域网，开启「设备互联」，进入「设置 → 我的设备 → 备份与恢复 → 智能存储」即可自动发现。
+            将手机连入同一 Wi-Fi 并开启「设备互联」，前往「设置 → 我的设备 → 备份与恢复 → 智能存储」即可自动发现。
           </p>
         </div>
 
-        <div style={{ padding: 12, borderRadius: 8, background: 'var(--bg-subtle)' }}>
+        <div style={{ padding: 14, borderRadius: 16, background: 'var(--bg-subtle)' }}>
           <div className="row" style={{ marginBottom: 6 }}>
             <span className="badge badge-neutral">3</span>
-            <strong style={{ fontSize: 13 }}>搜不到设备？</strong>
+            <strong style={{ fontSize: 13.5 }}>搜不到设备？</strong>
           </div>
-          <p className="stat-sub" style={{ margin: 0 }}>
-            跨网段或路由器隔离 mDNS 时，可在「账号管理」填入手机局域网 IP 定向连接，并放行 UDP 5353 及 <span className="mono">{kcpPortBase}+</span>。
+          <p className="stat-sub" style={{ margin: '0 0 10px' }}>
+            跨网段时可在「小米账号」填入手机 IP 定向发现，并放行 UDP 5353 与 <span className="mono">{kcpPortBase}+</span>。
           </p>
+          <button className="btn btn-sm" onClick={() => onNavigate('diagnostics')}>
+            查看系统自检
+          </button>
         </div>
       </div>
     </div>
