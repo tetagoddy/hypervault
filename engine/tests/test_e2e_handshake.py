@@ -817,7 +817,7 @@ def test_udp_server_deduplicates_same_device_on_reconnect_port(tmp_path) -> None
 
 
 def test_peer_not_expired_during_active_dfs_and_screen_off_heartbeat(tmp_path) -> None:
-    """Authenticated peers get >=600s screen-off timeout, active DFS prevents expiry, and stale sn>0 skips peer_started."""
+    """Authenticated peers get >=3600s screen-off timeout, active DFS/SMB keepalive prevents expiry, and 0 disables expiry."""
     from types import SimpleNamespace
     from cryptography import x509
     from hypervault_engine.kcp import CMD_PUSH, KCP_HEADER
@@ -847,7 +847,7 @@ def test_peer_not_expired_during_active_dfs_and_screen_off_heartbeat(tmp_path) -
         storage=storage,
         on_event=lambda ev, data: events.append((ev, data)),
     )
-    assert server._auth_idle_timeout >= 600.0
+    assert server._auth_idle_timeout >= 3600.0
 
     # 1. Stale sn>0 PUSH from unknown port must drop silently without emitting peer_started
     stale_pkt = KCP_HEADER.pack(KCP_CONV, CMD_PUSH, 0, 16, 1, 34, 0, 4) + b"\x01\x02\x03\x04"
@@ -860,7 +860,7 @@ def test_peer_not_expired_during_active_dfs_and_screen_off_heartbeat(tmp_path) -
     now = time.time()
     stopped = []
     fake_ep = SimpleNamespace(last_activity=now - 5.0, stop=lambda: stopped.append(True))
-    peer = PeerState(addr=("192.168.8.184", 40001), peer_conn_id=10, authenticated=True, last_seen=now - 700.0)
+    peer = PeerState(addr=("192.168.8.184", 40001), peer_conn_id=10, authenticated=True, last_seen=now - 3700.0)
     peer.logical[1] = LogicalSession(local_id=1, remote_id=1, logical_conn_id=1, dfs_endpoint=fake_ep)  # type: ignore[arg-type]
     server._peers[peer.addr] = peer
     with server._lock:
@@ -869,8 +869,27 @@ def test_peer_not_expired_during_active_dfs_and_screen_off_heartbeat(tmp_path) -
     assert not stopped
     assert peer.addr in server._peers
 
-    # Once both control channel and DFS are idle past timeout, peer is pruned cleanly
-    fake_ep.last_activity = now - 700.0
+    # 3. SMB keepalive touch_peers_by_ip renews last_seen and prevents expiry
+    fake_ep.last_activity = now - 3700.0
+    assert server.touch_peers_by_ip(["192.168.8.184"]) == 1
+    with server._lock:
+        expired = server._prune_stale_peers_locked(now)
+    assert expired == []
+
+    # 4. auth_idle_timeout=0 disables expiry for authenticated peers while unauthenticated still expire
+    peer.last_seen = now - 100000.0
+    fake_ep.last_activity = now - 100000.0
+    unauth = PeerState(addr=("192.168.8.199", 40002), peer_conn_id=0, authenticated=False, last_seen=now - 30.0)
+    server._peers[unauth.addr] = unauth
+    server.update_protocol_settings(auth_idle_timeout=0.0)
+    with server._lock:
+        expired = server._prune_stale_peers_locked(now)
+    assert expired == ["192.168.8.199"]
+    assert peer.addr in server._peers
+    assert unauth.addr not in server._peers
+
+    # 5. Once timeout is restored and both control channel and DFS are idle past timeout, peer is pruned cleanly
+    server.update_protocol_settings(auth_idle_timeout=3600.0)
     with server._lock:
         expired = server._prune_stale_peers_locked(now)
     assert expired == ["192.168.8.184"]

@@ -162,6 +162,7 @@ class DfsRpcService:
         checksum_provider: Callable[[str, str], str],
         on_event: Optional[Callable[[str, dict], None]] = None,
         max_checksum_workers: int = 2,
+        async_remove_dir: bool = True,
     ) -> None:
         self._server_did = server_did_short
         self._smb_info_provider = smb_info_provider
@@ -170,12 +171,18 @@ class DfsRpcService:
         self._remove_provider = remove_provider
         self._checksum_provider = checksum_provider
         self._on_event = on_event
+        self._async_remove_dir = bool(async_remove_dir)
         self._next_id = 1
         self._pending_callbacks: set[int] = set()
         self._pool = ThreadPoolExecutor(max_workers=max_checksum_workers, thread_name_prefix="hv-md5")
+        self._cleanup_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hv-rm")
+
+    def set_async_remove_dir(self, enabled: bool) -> None:
+        self._async_remove_dir = bool(enabled)
 
     def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
+        self._cleanup_pool.shutdown(wait=False, cancel_futures=True)
 
     def _emit(self, event: str, data: dict) -> None:
         if self._on_event:
@@ -294,8 +301,26 @@ class DfsRpcService:
         if method == "distributedfile.removeDirectory":
             if len(params) != 2 or not isinstance(params[0], str) or not isinstance(params[1], str):
                 return [rpc_error(-32602, "Invalid params", req_id)]
+            peer_arg, path_arg = params[0], params[1]
+            if self._async_remove_dir and async_reply_fn is not None:
+                def _remove_and_reply() -> None:
+                    try:
+                        code = int(self._remove_provider(peer_arg, path_arg))
+                    except ValueError as exc:
+                        self._emit("rpc_metadata_refused", {"error": str(exc)})
+                        async_reply_fn(rpc_error(-32603, str(exc), req_id))
+                        return
+                    except Exception as exc:
+                        self._emit("rpc_metadata_error", {"error": str(exc)})
+                        async_reply_fn(rpc_error(-32603, "Remove failed", req_id))
+                        return
+                    self._emit("rpc_metadata", {"code": code, "async": True})
+                    async_reply_fn(rpc_success(req_id, code))
+
+                self._cleanup_pool.submit(_remove_and_reply)
+                return []
             try:
-                code = int(self._remove_provider(params[0], params[1]))
+                code = int(self._remove_provider(peer_arg, path_arg))
             except ValueError as exc:
                 self._emit("rpc_metadata_refused", {"error": str(exc)})
                 return [rpc_error(-32603, str(exc), req_id)]

@@ -1098,6 +1098,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"allowCidrs":     st.AllowCIDRs,
 		"lowSpaceWarnGb": st.LowSpaceWarnGB,
 		"webhook":        st.Webhook,
+		"protocol":       st.Protocol,
 		"dataDir":        s.cfg.DataDir,
 		"backupDir":      s.cfg.BackupDir,
 		"runDir":         s.cfg.RunDir,
@@ -1109,11 +1110,12 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		DisplayName               string                `json:"displayName"`
-		AllowCIDRs                []string              `json:"allowCidrs"`
-		LowSpaceWarnGB            *int                  `json:"lowSpaceWarnGb"`
-		Webhook                   *config.WebhookConfig `json:"webhook"`
-		SyncDisplayNameToAccounts bool                  `json:"syncDisplayNameToAccounts"`
+		DisplayName               string                   `json:"displayName"`
+		AllowCIDRs                []string                 `json:"allowCidrs"`
+		LowSpaceWarnGB            *int                     `json:"lowSpaceWarnGb"`
+		Webhook                   *config.WebhookConfig    `json:"webhook"`
+		Protocol                  *config.ProtocolSettings `json:"protocol"`
+		SyncDisplayNameToAccounts bool                     `json:"syncDisplayNameToAccounts"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -1122,6 +1124,17 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if req.LowSpaceWarnGB != nil && *req.LowSpaceWarnGB < 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "lowSpaceWarnGb must be >= 0"})
 		return
+	}
+	if req.Protocol != nil {
+		p := req.Protocol
+		if p.PeerIdleTimeoutSec != 0 && (p.PeerIdleTimeoutSec < 60 || p.PeerIdleTimeoutSec > 86400) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "设备空闲超时须为 0（永不超时）或 60～86400 秒"})
+			return
+		}
+		if p.UnauthIdleTimeoutSec < 5 || p.UnauthIdleTimeoutSec > 300 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "未认证探测超时须在 5～300 秒之间"})
+			return
+		}
 	}
 	var cleanedCIDRs []string
 	if len(req.AllowCIDRs) > 0 {
@@ -1165,9 +1178,15 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			st.Webhook = wh
 		}
+		if req.Protocol != nil {
+			st.Protocol = *req.Protocol
+		}
 	}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	if req.Protocol != nil {
+		s.accounts.ApplyProtocolSettings(*req.Protocol)
 	}
 	if req.SyncDisplayNameToAccounts && cleanName != "" {
 		for _, acct := range s.accounts.List() {

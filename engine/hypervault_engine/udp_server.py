@@ -137,6 +137,9 @@ class HyperVaultUdpServer:
         storage: StorageAdapter,
         state_version: int = 1,
         on_event: Optional[Callable[[str, dict], None]] = None,
+        auth_idle_timeout: float = 3600.0,
+        unauth_idle_timeout: float = 15.0,
+        async_remove_dir: bool = True,
     ) -> None:
         self.host_ip = host_ip
         self.kcp_port = kcp_port
@@ -160,8 +163,9 @@ class HyperVaultUdpServer:
         self._rpc_out_lock = threading.Lock()
         self._pending_rpc_out: List[Tuple[Tuple[str, int], int, bytes]] = []
         self._last_drop_log: Dict[str, float] = {}
-        self._auth_idle_timeout: float = 600.0
-        self._unauth_idle_timeout: float = 15.0
+        self._auth_idle_timeout: float = 0.0 if auth_idle_timeout <= 0 else max(60.0, float(auth_idle_timeout))
+        self._unauth_idle_timeout: float = max(5.0, float(unauth_idle_timeout))
+        self._async_remove_dir: bool = bool(async_remove_dir)
         self._started_ms = int(time.monotonic() * 1000)
 
     def _emit(self, event: str, data: dict) -> None:
@@ -191,6 +195,39 @@ class HyperVaultUdpServer:
                 self.display_name = display_name
             if state_version is not None:
                 self.state_version = state_version
+
+    def update_protocol_settings(
+        self,
+        *,
+        auth_idle_timeout: Optional[float] = None,
+        unauth_idle_timeout: Optional[float] = None,
+        async_remove_dir: Optional[bool] = None,
+    ) -> None:
+        with self._lock:
+            if auth_idle_timeout is not None:
+                self._auth_idle_timeout = 0.0 if auth_idle_timeout <= 0 else max(60.0, float(auth_idle_timeout))
+            if unauth_idle_timeout is not None:
+                self._unauth_idle_timeout = max(5.0, float(unauth_idle_timeout))
+            if async_remove_dir is not None:
+                self._async_remove_dir = bool(async_remove_dir)
+                for p in self._peers.values():
+                    for ls in p.logical.values():
+                        if ls.rpc_service is not None:
+                            ls.rpc_service.set_async_remove_dir(self._async_remove_dir)
+
+    def touch_peers_by_ip(self, ips: List[str]) -> int:
+        if not ips:
+            return 0
+        ip_set = set(ips)
+        now_ts = time.time()
+        touched = 0
+        with self._lock:
+            for p in self._peers.values():
+                if (p.authenticated or p.peer_conn_id != 0) and p.addr[0] in ip_set:
+                    if now_ts > p.last_seen:
+                        p.last_seen = now_ts
+                    touched += 1
+        return touched
 
     def _intermediates(self) -> List[x509.Certificate]:
         if self.identity.cert2_pem:
@@ -466,6 +503,7 @@ class HyperVaultUdpServer:
             remove_provider=self.storage.remove_metadata,
             checksum_provider=self.storage.file_md5,
             on_event=self._on_event,
+            async_remove_dir=self._async_remove_dir,
         )
         ep = DfsDataEndpoint(
             host_ip=self.host_ip,
@@ -1010,11 +1048,14 @@ class HyperVaultUdpServer:
         expired_ips: List[str] = []
         stale: List[Tuple[str, int]] = []
         for a, p in self._peers.items():
+            is_auth = p.authenticated or p.peer_conn_id != 0
+            if is_auth and self._auth_idle_timeout <= 0:
+                continue
             effective_last = p.last_seen
             for ls in p.logical.values():
                 if ls.dfs_endpoint is not None and ls.dfs_endpoint.last_activity > effective_last:
                     effective_last = ls.dfs_endpoint.last_activity
-            limit = self._auth_idle_timeout if (p.authenticated or p.peer_conn_id != 0) else self._unauth_idle_timeout
+            limit = self._auth_idle_timeout if is_auth else self._unauth_idle_timeout
             if now_wall - effective_last > limit:
                 stale.append(a)
         for a in stale:

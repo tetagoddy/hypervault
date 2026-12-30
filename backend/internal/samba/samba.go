@@ -35,9 +35,15 @@ type Instance struct {
 	PublicPort int // LAN port advertised to Xiaomi phone (e.g. 1446)
 	InnerPort  int // loopback smbd port (e.g. 24460)
 
-	rxBytes atomic.Uint64
-	txBytes atomic.Uint64
-	running atomic.Bool
+	rxBytes        atomic.Uint64
+	txBytes        atomic.Uint64
+	activeConns    atomic.Int64
+	lastActiveUnix atomic.Int64
+	running        atomic.Bool
+
+	peerMu          sync.Mutex
+	activePeerConns map[string]int
+	peerLastActive  map[string]int64
 
 	mu       sync.Mutex
 	cmd      *exec.Cmd
@@ -310,14 +316,66 @@ func (in *Instance) proxyConn(client net.Conn) {
 	}
 	defer backend.Close()
 
+	var remoteIP string
+	if addr := client.RemoteAddr(); addr != nil {
+		if host, _, err := net.SplitHostPort(addr.String()); err == nil {
+			remoteIP = host
+		}
+	}
+	nowUnix := time.Now().Unix()
+	in.activeConns.Add(1)
+	in.lastActiveUnix.Store(nowUnix)
+	defer in.activeConns.Add(-1)
+
+	if remoteIP != "" {
+		in.peerMu.Lock()
+		if in.activePeerConns == nil {
+			in.activePeerConns = make(map[string]int)
+		}
+		if in.peerLastActive == nil {
+			in.peerLastActive = make(map[string]int64)
+		}
+		in.activePeerConns[remoteIP]++
+		in.peerLastActive[remoteIP] = nowUnix
+		in.peerMu.Unlock()
+		defer func() {
+			ts := time.Now().Unix()
+			in.peerMu.Lock()
+			if in.activePeerConns != nil {
+				if n := in.activePeerConns[remoteIP] - 1; n <= 0 {
+					delete(in.activePeerConns, remoteIP)
+				} else {
+					in.activePeerConns[remoteIP] = n
+				}
+			}
+			if in.peerLastActive == nil {
+				in.peerLastActive = make(map[string]int64)
+			}
+			in.peerLastActive[remoteIP] = ts
+			in.peerMu.Unlock()
+		}()
+	}
+
 	copyMetered := func(dst, src net.Conn, counter *atomic.Uint64) {
 		buf := make([]byte, 32*1024)
+		var lastTouch int64
 		for {
 			nr, rerr := src.Read(buf)
 			if nr > 0 {
 				nw, werr := dst.Write(buf[:nr])
 				if nw > 0 {
 					counter.Add(uint64(nw))
+					ts := time.Now().Unix()
+					in.lastActiveUnix.Store(ts)
+					if remoteIP != "" && ts != lastTouch {
+						lastTouch = ts
+						in.peerMu.Lock()
+						if in.peerLastActive == nil {
+							in.peerLastActive = make(map[string]int64)
+						}
+						in.peerLastActive[remoteIP] = ts
+						in.peerMu.Unlock()
+					}
 				}
 				if werr != nil || nw != nr {
 					return
@@ -339,6 +397,50 @@ func (in *Instance) proxyConn(client net.Conn) {
 		done <- struct{}{}
 	}()
 	<-done
+}
+
+func (in *Instance) ActiveConns() int64 {
+	return in.activeConns.Load()
+}
+
+func (in *Instance) LastActiveUnix() int64 {
+	return in.lastActiveUnix.Load()
+}
+
+func (in *Instance) ActivePeerIPs(within time.Duration) []string {
+	nowUnix := time.Now().Unix()
+	withinSec := int64(within.Seconds())
+	if withinSec < 1 {
+		withinSec = 1
+	}
+	pruneSec := withinSec
+	if pruneSec < 60 {
+		pruneSec = 60
+	}
+	in.peerMu.Lock()
+	defer in.peerMu.Unlock()
+	if len(in.activePeerConns) == 0 && len(in.peerLastActive) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in.activePeerConns)+len(in.peerLastActive))
+	var out []string
+	for ip, n := range in.activePeerConns {
+		if n > 0 {
+			seen[ip] = struct{}{}
+			out = append(out, ip)
+		}
+	}
+	for ip, ts := range in.peerLastActive {
+		if nowUnix-ts <= withinSec {
+			if _, ok := seen[ip]; !ok {
+				seen[ip] = struct{}{}
+				out = append(out, ip)
+			}
+		} else if nowUnix-ts > pruneSec && in.activePeerConns[ip] <= 0 {
+			delete(in.peerLastActive, ip)
+		}
+	}
+	return out
 }
 
 func (in *Instance) Bytes() (rx uint64, tx uint64) {

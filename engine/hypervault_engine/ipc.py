@@ -58,6 +58,9 @@ class EngineController:
         self.smb_user: str = args.get("smb_user", "hypervault")
         self.smb_password: str = args.get("smb_password", "")
         self.smb_port: int = int(args.get("smb_port", 1446))
+        self.peer_idle_timeout: int = int(args.get("peer_idle_timeout", 3600))
+        self.unauth_idle_timeout: int = int(args.get("unauth_idle_timeout", 15))
+        self.async_remove_dir: bool = bool(args.get("async_remove_dir", True))
 
         self.account_dir = self.data_dir / "accounts" / self.account_id
         self.identity_dir = self.account_dir / "identity"
@@ -128,6 +131,9 @@ class EngineController:
             storage=self._storage,
             state_version=ver,
             on_event=self._on_udp_event,
+            auth_idle_timeout=float(self.peer_idle_timeout),
+            unauth_idle_timeout=float(self.unauth_idle_timeout),
+            async_remove_dir=self.async_remove_dir,
         )
         self._udp.start()
         self._mdns = MdnsAdvertiser(
@@ -183,6 +189,11 @@ class EngineController:
             "identity": self._identity.to_public_info(),
             "session": self._session.to_safe_summary() if self._session else None,
             "peers": self._udp.peer_summaries() if self._udp else [],
+            "protocol": {
+                "peerIdleTimeoutSec": self.peer_idle_timeout,
+                "unauthIdleTimeoutSec": self.unauth_idle_timeout,
+                "asyncRemoveDirectory": self.async_remove_dir,
+            },
         }
 
     def _is_qr_active(self, gen_id: int, cancel_ev: threading.Event) -> bool:
@@ -275,6 +286,32 @@ class EngineController:
                 else:
                     self._start_network()
             self.emit("status", self.status_dict())
+        elif action == "update_protocol":
+            if "peer_idle_timeout" in cmd:
+                val = int(cmd["peer_idle_timeout"])
+                self.peer_idle_timeout = 0 if val <= 0 else max(60, val)
+            if "unauth_idle_timeout" in cmd:
+                self.unauth_idle_timeout = max(5, int(cmd["unauth_idle_timeout"]))
+            if "async_remove_dir" in cmd:
+                self.async_remove_dir = bool(cmd["async_remove_dir"])
+            if self._udp:
+                self._udp.update_protocol_settings(
+                    auth_idle_timeout=float(self.peer_idle_timeout),
+                    unauth_idle_timeout=float(self.unauth_idle_timeout),
+                    async_remove_dir=self.async_remove_dir,
+                )
+            self.emit(
+                "protocol_settings_updated",
+                {
+                    "peerIdleTimeoutSec": self.peer_idle_timeout,
+                    "unauthIdleTimeoutSec": self.unauth_idle_timeout,
+                    "asyncRemoveDirectory": self.async_remove_dir,
+                },
+            )
+        elif action == "smb_keepalive":
+            if self._udp:
+                ips = [str(x) for x in (cmd.get("ips") or []) if x]
+                self._udp.touch_peers_by_ip(ips)
         elif action == "delete_cloud_device":
             if self._session:
                 try:

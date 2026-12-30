@@ -342,4 +342,74 @@ func TestSecurityAndGlobalSortRegressions(t *testing.T) {
 	if lockoutCidrRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for self-locking CIDR, got %d %s", lockoutCidrRec.Code, lockoutCidrRec.Body.String())
 	}
+
+	// 5. Protocol settings defaults, validation, persistence & reload
+	t.Setenv("DATA_DIR", filepath.Join(tmp, "cfgdata"))
+	t.Setenv("BACKUP_DIR", filepath.Join(tmp, "cfgbk"))
+	t.Setenv("RUN_DIR", filepath.Join(tmp, "cfgrun"))
+	loadedCfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load failed: %v", err)
+	}
+	if loadedCfg.Settings.Protocol != (config.ProtocolSettings{
+		PeerIdleTimeoutSec:   3600,
+		UnauthIdleTimeoutSec: 15,
+		SMBActivityKeepalive: true,
+		AsyncRemoveDirectory: true,
+		HideNonMobilePeers:   false,
+	}) {
+		t.Fatalf("unexpected default protocol settings: %+v", loadedCfg.Settings.Protocol)
+	}
+	if err := loadedCfg.UpdateSettings(func(st *config.Settings) {
+		st.Protocol.PeerIdleTimeoutSec = 0
+		st.Protocol.SMBActivityKeepalive = false
+		st.Protocol.HideNonMobilePeers = true
+	}); err != nil {
+		t.Fatalf("save protocol settings failed: %v", err)
+	}
+	reloadedCfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load reload failed: %v", err)
+	}
+	if reloadedCfg.Settings.Protocol.PeerIdleTimeoutSec != 0 || reloadedCfg.Settings.Protocol.SMBActivityKeepalive || !reloadedCfg.Settings.Protocol.HideNonMobilePeers || !reloadedCfg.Settings.Protocol.AsyncRemoveDirectory {
+		t.Fatalf("unexpected reloaded protocol settings: %+v", reloadedCfg.Settings.Protocol)
+	}
+
+	badPeer := httptest.NewRequest("PUT", "/api/v1/settings", strings.NewReader(`{"protocol":{"peerIdleTimeoutSec":30,"unauthIdleTimeoutSec":15,"smbActivityKeepalive":true,"asyncRemoveDirectory":true,"hideNonMobilePeers":false}}`))
+	badPeer.RemoteAddr = "127.0.0.1:50000"
+	badPeerRec := httptest.NewRecorder()
+	handler.ServeHTTP(badPeerRec, badPeer)
+	if badPeerRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for peerIdleTimeoutSec=30, got %d %s", badPeerRec.Code, badPeerRec.Body.String())
+	}
+
+	badUnauth := httptest.NewRequest("PUT", "/api/v1/settings", strings.NewReader(`{"protocol":{"peerIdleTimeoutSec":3600,"unauthIdleTimeoutSec":2,"smbActivityKeepalive":true,"asyncRemoveDirectory":true,"hideNonMobilePeers":false}}`))
+	badUnauth.RemoteAddr = "127.0.0.1:50000"
+	badUnauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(badUnauthRec, badUnauth)
+	if badUnauthRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unauthIdleTimeoutSec=2, got %d %s", badUnauthRec.Code, badUnauthRec.Body.String())
+	}
+
+	okProto := httptest.NewRequest("PUT", "/api/v1/settings", strings.NewReader(`{"protocol":{"peerIdleTimeoutSec":0,"unauthIdleTimeoutSec":20,"smbActivityKeepalive":true,"asyncRemoveDirectory":true,"hideNonMobilePeers":true}}`))
+	okProto.RemoteAddr = "127.0.0.1:50000"
+	okProtoRec := httptest.NewRecorder()
+	handler.ServeHTTP(okProtoRec, okProto)
+	if okProtoRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid protocol settings, got %d %s", okProtoRec.Code, okProtoRec.Body.String())
+	}
+
+	getSet := httptest.NewRequest("GET", "/api/v1/settings", nil)
+	getSet.RemoteAddr = "127.0.0.1:50000"
+	getSetRec := httptest.NewRecorder()
+	handler.ServeHTTP(getSetRec, getSet)
+	var gs struct {
+		Protocol config.ProtocolSettings `json:"protocol"`
+	}
+	if err := json.Unmarshal(getSetRec.Body.Bytes(), &gs); err != nil {
+		t.Fatalf("decode settings failed: %v", err)
+	}
+	if gs.Protocol.PeerIdleTimeoutSec != 0 || gs.Protocol.UnauthIdleTimeoutSec != 20 || !gs.Protocol.HideNonMobilePeers {
+		t.Fatalf("unexpected GET settings protocol: %+v", gs.Protocol)
+	}
 }

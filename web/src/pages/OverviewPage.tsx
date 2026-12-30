@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowRight, ChevronRight, HardDrive, Lock, Smartphone } from 'lucide-react';
+import { AlertTriangle, ArrowRight, ChevronRight, HardDrive, Laptop, Lock, Smartphone } from 'lucide-react';
 import {
   AccountView,
   formatBytes,
@@ -211,7 +211,14 @@ export function OverviewPage({
                   <div className="row-between">
                     <div className="row">
                       <span className={`dot ${p.authenticated ? 'ok-pulse' : 'warn'}`} />
-                      <strong style={{ fontSize: 13.5 }}>{p.marketName || p.name || p.model || '小米手机'}</strong>
+                      <strong style={{ fontSize: 13.5 }}>
+                        {p.marketName || p.name || p.model || (p.deviceType === 21 ? '小米电脑' : '小米手机')}
+                      </strong>
+                      {p.deviceType === 21 && (
+                        <span className="badge badge-neutral" style={{ gap: 4 }}>
+                          <Laptop size={11} /> 电脑
+                        </span>
+                      )}
                       <span className="badge badge-neutral">{p.accountLabel}</span>
                     </div>
                     <span className="mono stat-sub">{p.ip}</span>

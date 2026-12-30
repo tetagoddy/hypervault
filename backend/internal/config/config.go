@@ -10,7 +10,26 @@ import (
 	"sync"
 )
 
-const Version = "0.3.19"
+const Version = "0.3.20"
+
+// ProtocolSettings configures engine timeouts, keepalives, and device visibility.
+type ProtocolSettings struct {
+	PeerIdleTimeoutSec   int  `json:"peerIdleTimeoutSec"`
+	UnauthIdleTimeoutSec int  `json:"unauthIdleTimeoutSec"`
+	SMBActivityKeepalive bool `json:"smbActivityKeepalive"`
+	AsyncRemoveDirectory bool `json:"asyncRemoveDirectory"`
+	HideNonMobilePeers   bool `json:"hideNonMobilePeers"`
+}
+
+func DefaultProtocolSettings() ProtocolSettings {
+	return ProtocolSettings{
+		PeerIdleTimeoutSec:   3600,
+		UnauthIdleTimeoutSec: 15,
+		SMBActivityKeepalive: true,
+		AsyncRemoveDirectory: true,
+		HideNonMobilePeers:   false,
+	}
+}
 
 // WebhookConfig defines optional HTTP notification delivery.
 type WebhookConfig struct {
@@ -39,9 +58,10 @@ type Settings struct {
 	AuthRequired   bool            `json:"authRequired"`
 	AllowCIDRs     []string        `json:"allowCidrs"`
 	LowSpaceWarnGB int             `json:"lowSpaceWarnGb"`
-	Webhook        WebhookConfig   `json:"webhook"`
-	Retention      RetentionPolicy `json:"retention"`
-	LastScheduled  string          `json:"lastScheduled,omitempty"`
+	Webhook        WebhookConfig    `json:"webhook"`
+	Retention      RetentionPolicy  `json:"retention"`
+	Protocol       ProtocolSettings `json:"protocol"`
+	LastScheduled  string           `json:"lastScheduled,omitempty"`
 }
 
 // Config combines env-derived deployment settings and persistent Settings.
@@ -144,6 +164,7 @@ func Load() (*Config, error) {
 				MaxAgeDays:   0,
 				MoveToTrash:  true,
 			},
+			Protocol: DefaultProtocolSettings(),
 		},
 	}
 
@@ -185,6 +206,25 @@ func Load() (*Config, error) {
 			}
 			if loaded.Retention.ScheduleTime != "" {
 				cfg.Settings.Retention = loaded.Retention
+			}
+			if rawProto, ok := rawMap["protocol"]; ok {
+				var protoMap map[string]json.RawMessage
+				_ = json.Unmarshal(rawProto, &protoMap)
+				if _, exists := protoMap["peerIdleTimeoutSec"]; exists {
+					cfg.Settings.Protocol.PeerIdleTimeoutSec = loaded.Protocol.PeerIdleTimeoutSec
+				}
+				if _, exists := protoMap["unauthIdleTimeoutSec"]; exists {
+					cfg.Settings.Protocol.UnauthIdleTimeoutSec = loaded.Protocol.UnauthIdleTimeoutSec
+				}
+				if _, exists := protoMap["smbActivityKeepalive"]; exists {
+					cfg.Settings.Protocol.SMBActivityKeepalive = loaded.Protocol.SMBActivityKeepalive
+				}
+				if _, exists := protoMap["asyncRemoveDirectory"]; exists {
+					cfg.Settings.Protocol.AsyncRemoveDirectory = loaded.Protocol.AsyncRemoveDirectory
+				}
+				if _, exists := protoMap["hideNonMobilePeers"]; exists {
+					cfg.Settings.Protocol.HideNonMobilePeers = loaded.Protocol.HideNonMobilePeers
+				}
 			}
 			cfg.Settings.LastScheduled = loaded.LastScheduled
 		}

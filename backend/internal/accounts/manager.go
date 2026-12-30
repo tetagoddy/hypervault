@@ -29,6 +29,7 @@ type PeerInfo struct {
 	IP            string `json:"ip"`
 	Port          int    `json:"port"`
 	DeviceID      string `json:"deviceId"`
+	DeviceType    int    `json:"deviceType"`
 	Name          string `json:"name"`
 	MarketName    string `json:"marketName"`
 	Model         string `json:"model"`
@@ -344,6 +345,11 @@ func (m *Manager) launchEngine(rt *runtime, kcpPort int) <-chan error {
 	rt.mu.RUnlock()
 
 	backupRoot := filepath.Join(m.cfg.BackupDir, rec.StorageDirName)
+	proto := m.cfg.GetSettings().Protocol
+	unauthSec := proto.UnauthIdleTimeoutSec
+	if unauthSec < 5 {
+		unauthSec = 15
+	}
 	args := []string{
 		"-m", "hypervault_engine.cli",
 		"--account-id", rec.ID,
@@ -355,6 +361,11 @@ func (m *Manager) launchEngine(rt *runtime, kcpPort int) <-chan error {
 		"--smb-user", rt.smb.User,
 		"--smb-password", rt.smb.Password,
 		"--smb-port", strconv.Itoa(rt.smb.PublicPort),
+		"--peer-idle-timeout", strconv.Itoa(proto.PeerIdleTimeoutSec),
+		"--unauth-idle-timeout", strconv.Itoa(unauthSec),
+	}
+	if !proto.AsyncRemoveDirectory {
+		args = append(args, "--sync-remove-dir")
 	}
 	if rec.Paused {
 		args = append(args, "--paused")
@@ -534,11 +545,17 @@ func (m *Manager) handleEngineEvent(rt *runtime, event string, data map[string]a
 func (m *Manager) rateLoop() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	keepaliveTick := 0
 	for {
 		select {
 		case <-m.stopCh:
 			return
 		case now := <-ticker.C:
+			keepaliveTick++
+			doKeepalive := keepaliveTick >= 10 && m.cfg.GetSettings().Protocol.SMBActivityKeepalive
+			if keepaliveTick >= 10 {
+				keepaliveTick = 0
+			}
 			m.mu.RLock()
 			list := make([]*runtime, 0, len(m.runtimes))
 			for _, rt := range m.runtimes {
@@ -561,18 +578,51 @@ func (m *Manager) rateLoop() {
 				rt.lastRx = rx
 				rt.lastTx = tx
 				rt.lastSample = now
+				engineUp := rt.engineRunning
 				rt.mu.Unlock()
+
+				if doKeepalive && engineUp {
+					if ips := rt.smb.ActivePeerIPs(15 * time.Second); len(ips) > 0 {
+						go func(r *runtime, active []string) {
+							_ = m.sendCmd(r, map[string]any{"cmd": "smb_keepalive", "ips": active})
+						}(rt, ips)
+					}
+				}
 			}
 		}
 	}
 }
 
+func (m *Manager) ApplyProtocolSettings(p config.ProtocolSettings) {
+	m.mu.RLock()
+	list := make([]*runtime, 0, len(m.runtimes))
+	for _, rt := range m.runtimes {
+		list = append(list, rt)
+	}
+	m.mu.RUnlock()
+	cmd := map[string]any{
+		"cmd":                 "update_protocol",
+		"peer_idle_timeout":   p.PeerIdleTimeoutSec,
+		"unauth_idle_timeout": p.UnauthIdleTimeoutSec,
+		"async_remove_dir":    p.AsyncRemoveDirectory,
+	}
+	for _, rt := range list {
+		_ = m.sendCmd(rt, cmd)
+	}
+}
+
 func (m *Manager) viewOf(rt *runtime) StatusView {
 	rx, tx := rt.smb.Bytes()
+	hideNonMobile := m.cfg.GetSettings().Protocol.HideNonMobilePeers
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
-	peers := make([]PeerInfo, len(rt.peers))
-	copy(peers, rt.peers)
+	peers := make([]PeerInfo, 0, len(rt.peers))
+	for _, p := range rt.peers {
+		if hideNonMobile && p.DeviceType == 21 {
+			continue
+		}
+		peers = append(peers, p)
+	}
 	return StatusView{
 		Record:        rt.rec,
 		KCPPort:       m.cfg.KCPPortBase + rt.rec.Slot,

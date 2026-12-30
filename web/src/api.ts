@@ -13,6 +13,7 @@ export interface PeerInfo {
   ip: string;
   port: number;
   deviceId: string;
+  deviceType?: number;
   name: string;
   marketName: string;
   model: string;
@@ -219,6 +220,14 @@ export interface WebhookConfig {
   onLowSpace: boolean;
 }
 
+export interface ProtocolSettings {
+  peerIdleTimeoutSec: number;
+  unauthIdleTimeoutSec: number;
+  smbActivityKeepalive: boolean;
+  asyncRemoveDirectory: boolean;
+  hideNonMobilePeers: boolean;
+}
+
 export interface SettingsData {
   displayName: string;
   webUser: string;
@@ -226,6 +235,7 @@ export interface SettingsData {
   allowCidrs: string[];
   lowSpaceWarnGb: number;
   webhook: WebhookConfig;
+  protocol?: ProtocolSettings;
   dataDir: string;
   backupDir: string;
   runDir: string;

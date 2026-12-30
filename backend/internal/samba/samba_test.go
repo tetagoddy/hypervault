@@ -87,18 +87,37 @@ func TestProxyMetering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
 	payload := []byte("hello-hypervault-smb-metering")
 	_, _ = conn.Write(payload)
 	buf := make([]byte, len(payload))
 	_, err = io.ReadFull(conn, buf)
 	if err != nil || string(buf) != string(payload) {
+		_ = conn.Close()
 		t.Fatalf("echo mismatch: %q err=%v", buf, err)
 	}
 	time.Sleep(30 * time.Millisecond)
 	rx, tx := inst.Bytes()
 	if rx != uint64(len(payload)) || tx != uint64(len(payload)) {
+		_ = conn.Close()
 		t.Fatalf("unexpected metering rx=%d tx=%d want %d", rx, tx, len(payload))
+	}
+	if got := inst.ActiveConns(); got != 1 {
+		_ = conn.Close()
+		t.Fatalf("expected ActiveConns=1 got %d", got)
+	}
+	activeIPs := inst.ActivePeerIPs(15 * time.Second)
+	if len(activeIPs) != 1 || activeIPs[0] != "127.0.0.1" {
+		_ = conn.Close()
+		t.Fatalf("expected ActivePeerIPs=[127.0.0.1] got %v", activeIPs)
+	}
+	_ = conn.Close()
+	time.Sleep(30 * time.Millisecond)
+	if got := inst.ActiveConns(); got != 0 {
+		t.Fatalf("expected ActiveConns=0 after close got %d", got)
+	}
+	recentIPs := inst.ActivePeerIPs(15 * time.Second)
+	if len(recentIPs) != 1 || recentIPs[0] != "127.0.0.1" {
+		t.Fatalf("expected recently closed peer retained in ActivePeerIPs got %v", recentIPs)
 	}
 	close(inst.stopCh)
 }

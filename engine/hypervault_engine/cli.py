@@ -21,6 +21,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--smb-port", type=int, default=1446)
     parser.add_argument("--paused", action="store_true")
     parser.add_argument("--directed-target", action="append", default=[])
+    parser.add_argument("--peer-idle-timeout", type=int, default=3600)
+    parser.add_argument("--unauth-idle-timeout", type=int, default=15)
+    parser.add_argument("--sync-remove-dir", action="store_true")
     ns = parser.parse_args(argv)
 
     ctrl = EngineController(
@@ -36,6 +39,9 @@ def main(argv: list[str] | None = None) -> int:
             "smb_port": ns.smb_port,
             "paused": ns.paused,
             "directed_targets": ns.directed_target,
+            "peer_idle_timeout": ns.peer_idle_timeout,
+            "unauth_idle_timeout": ns.unauth_idle_timeout,
+            "async_remove_dir": not ns.sync_remove_dir,
         }
     )
     ctrl.run_stdio()
