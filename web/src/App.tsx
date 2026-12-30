@@ -233,7 +233,7 @@ export function App() {
           <img src={logoSvg} alt="HyperVault" className="brand-logo" />
           <div style={{ minWidth: 0 }}>
             <div className="brand-name">HyperVault</div>
-            <div className="brand-sub">v{overview?.version || '0.3.5'}</div>
+            <div className="brand-sub">v{overview?.version || '0.3.6'}</div>
           </div>
           <button
             className="btn btn-ghost btn-icon mobile-menu-btn"

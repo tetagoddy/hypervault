@@ -146,10 +146,7 @@ def build_app_data(
     out += acct_prefix
 
     conn_medium = normalize_connection_medium(link_medium)
-    out += encode_tlv(
-        0x00,
-        bytes((0x18 | 0x01, advertisement_index & 0xFF, capability_flags & 0xFF, conn_medium)),
-    )
+    out += encode_tlv(0x00, bytes((0x01, conn_medium)))
     out += encode_tlv(0x0A, b"\x01" + struct.pack(">H", kcp_port))
     out += encode_tlv(0x01, bytes((NETWORKING_BITMAP,)))
     out += encode_tlv(NETWORKING_TYPE_TAG, b"")
@@ -384,6 +381,7 @@ class MdnsAdvertiser:
         self._lock = threading.Lock()
         self._mcast_sock: Optional[socket.socket] = None
         self._ucast_sock: Optional[socket.socket] = None
+        self._last_query_log: dict[str, float] = {}
 
     def update(
         self,
@@ -529,3 +527,8 @@ class MdnsAdvertiser:
                     self._mcast_sock.sendto(pkt, addr)
                 except OSError:
                     pass
+                if addr[0] != self._host_ip:
+                    prev_ts = self._last_query_log.get(addr[0], 0.0)
+                    if now - prev_ts >= 30.0:
+                        self._last_query_log[addr[0]] = now
+                        self._emit("mdns_query_replied", {"ip": addr[0], "port": addr[1]})

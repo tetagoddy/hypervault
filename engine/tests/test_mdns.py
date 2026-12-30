@@ -39,6 +39,8 @@ def test_app_data_roundtrip():
     assert parsed.kcp_port == 49521
     assert parsed.state_version == 7
     assert parsed.display_name == "HyperVault 群晖"
+    tlv0 = next(t for t in parsed.tlvs if t.tag == 0x00)
+    assert tlv0.value == bytes((0x01, 0x04))
 
 
 def test_app_data_txt_fits_255_bytes_even_with_long_name():

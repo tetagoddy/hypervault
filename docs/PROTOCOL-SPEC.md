@@ -203,7 +203,7 @@ Followed by ordered TLV records (`tag:u8, len:u8, value[len]`, total `AppData` b
 
 | Tag | Meaning | Encoding |
 |---|---|---|
-| `0x00` | Head extension | `bytes([0x18 \| 0x01, adv_index, cap_flags, conn_medium])` (`conn_medium=0x04` for LAN/WIFI_LAN) |
+| `0x00` | Head extension | `bytes([0x01, conn_medium])` (`conn_medium=0x04` for LAN/WIFI_LAN) |
 | `0x0a` | KCP endpoint | `b"\x01" + BE16(kcp_port)` |
 | `0x01` | Networking bitmap | `bytes([0x20])` |
 | `0x23` | Networking service marker | Empty `b""` followed by another `0x23` with `LE16(state_version)` |

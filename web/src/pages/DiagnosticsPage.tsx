@@ -14,6 +14,7 @@ const EVENT_LABELS: Record<string, string> = {
   qr_cancelled: '已取消扫码',
   qr_failed: '扫码登录未完成',
   mdns_started: 'mDNS 局域网广播已启动',
+  mdns_query_replied: '已响应手机的 mDNS 发现查询',
   listener_started: 'KCP 控制端口已监听',
   peer_started: '发现手机建立 UDP 会话',
   peer_synced: '手机物理连接同步完成',
