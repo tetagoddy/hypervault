@@ -814,3 +814,65 @@ def test_udp_server_deduplicates_same_device_on_reconnect_port(tmp_path) -> None
         sock1.close()
         sock2.close()
         server.stop()
+
+
+def test_peer_not_expired_during_active_dfs_and_screen_off_heartbeat(tmp_path) -> None:
+    """Authenticated peers get >=600s screen-off timeout, active DFS prevents expiry, and stale sn>0 skips peer_started."""
+    from types import SimpleNamespace
+    from cryptography import x509
+    from hypervault_engine.kcp import CMD_PUSH, KCP_HEADER
+    from hypervault_engine.udp_server import LogicalSession, PeerState
+
+    uid = "100009997"
+    ca_cert, ca_key = _make_shared_ca()
+    ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM)
+    nas_digest = b"\x99" * 32
+    nas_der, nas_key = make_leaf_with_ca(ca_cert, ca_key, uid, nas_digest, 20)
+    ident = DeviceIdentity(
+        root=tmp_path / "id_timeout",
+        device_digest=nas_digest,
+        uni_did="uni-nas-timeout",
+        private_key=nas_key,
+        cert2_pem=ca_pem,
+        cert3_pem=x509.load_der_x509_certificate(nas_der).public_bytes(serialization.Encoding.PEM),
+    )
+    storage = StorageAdapter(account_root=tmp_path / "bk_timeout", smb_user="hv", smb_password="pw", smb_port=1446)
+    events = []
+    server = HyperVaultUdpServer(
+        host_ip="127.0.0.1",
+        kcp_port=0,
+        user_id=uid,
+        identity=ident,
+        display_name="HV-Timeout",
+        storage=storage,
+        on_event=lambda ev, data: events.append((ev, data)),
+    )
+    assert server._auth_idle_timeout >= 600.0
+
+    # 1. Stale sn>0 PUSH from unknown port must drop silently without emitting peer_started
+    stale_pkt = KCP_HEADER.pack(KCP_CONV, CMD_PUSH, 0, 16, 1, 34, 0, 4) + b"\x01\x02\x03\x04"
+    server._process_datagram(("192.168.8.184", 59834), stale_pkt)
+    assert not any(ev == "peer_started" for ev, _ in events)
+    assert any(ev == "kcp_stale_session_dropped" for ev, _ in events)
+    assert server.peer_summaries() == []
+
+    # 2. Active DFS endpoint keeps peer alive even if control channel last_seen exceeded _auth_idle_timeout
+    now = time.time()
+    stopped = []
+    fake_ep = SimpleNamespace(last_activity=now - 5.0, stop=lambda: stopped.append(True))
+    peer = PeerState(addr=("192.168.8.184", 40001), peer_conn_id=10, authenticated=True, last_seen=now - 700.0)
+    peer.logical[1] = LogicalSession(local_id=1, remote_id=1, logical_conn_id=1, dfs_endpoint=fake_ep)  # type: ignore[arg-type]
+    server._peers[peer.addr] = peer
+    with server._lock:
+        expired = server._prune_stale_peers_locked(now)
+    assert expired == []
+    assert not stopped
+    assert peer.addr in server._peers
+
+    # Once both control channel and DFS are idle past timeout, peer is pruned cleanly
+    fake_ep.last_activity = now - 700.0
+    with server._lock:
+        expired = server._prune_stale_peers_locked(now)
+    assert expired == ["192.168.8.184"]
+    assert stopped == [True]
+    assert peer.addr not in server._peers

@@ -160,6 +160,8 @@ class HyperVaultUdpServer:
         self._rpc_out_lock = threading.Lock()
         self._pending_rpc_out: List[Tuple[Tuple[str, int], int, bytes]] = []
         self._last_drop_log: Dict[str, float] = {}
+        self._auth_idle_timeout: float = 600.0
+        self._unauth_idle_timeout: float = 15.0
         self._started_ms = int(time.monotonic() * 1000)
 
     def _emit(self, event: str, data: dict) -> None:
@@ -235,6 +237,7 @@ class HyperVaultUdpServer:
                     "ip": p.addr[0],
                     "port": p.addr[1],
                     "deviceId": did_short or f"{p.peer_conn_id:x}",
+                    "deviceType": p.metadata.device_type,
                     "name": p.metadata.device_name or p.metadata.market_name or "HyperOS Phone",
                     "marketName": p.metadata.market_name,
                     "model": p.metadata.model_name,
@@ -328,6 +331,8 @@ class HyperVaultUdpServer:
                     peer.metadata.device_name = dev.name
                 if dev.os_version:
                     peer.metadata.os_version = dev.os_version
+                if dev.device_type:
+                    peer.metadata.device_type = dev.device_type
                 if dev.device_id:
                     if len(dev.device_id) == 8 and all(c in b"0123456789abcdefABCDEF" for c in dev.device_id):
                         peer.metadata.device_id_short = dev.device_id.decode("ascii").lower()
@@ -469,6 +474,7 @@ class HyperVaultUdpServer:
             trans_key=req.trans_key,
             async_packet_handler=rpc.handle_npacket_async,
             on_event=self._on_event,
+            on_activity=lambda p=peer: setattr(p, "last_seen", time.time()),
         )
         ep.start()
         ls.rpc_service = rpc
@@ -832,157 +838,195 @@ class HyperVaultUdpServer:
         self._emit("user_payload_unhandled_service", {"ip": peer.addr[0], "service": ls.service_name})
 
     def _process_datagram(self, addr: Tuple[str, int], data: bytes) -> None:
-        with self._lock:
-            self._defer_depth += 1
-            try:
-                peer = self._peers.get(addr)
-                now_ts = time.time()
-                if peer is None:
-                    if len(data) == KCP_HEADER.size:
-                        _c, init_cmd, *_rest = KCP_HEADER.unpack_from(data, 0)
-                        if init_cmd == CMD_ACK:
-                            return
-                    stale_same_ip = [
-                        a
-                        for a, p in self._peers.items()
-                        if a[0] == addr[0] and not p.authenticated and p.peer_conn_id == 0
-                    ]
-                    for old_a in stale_same_ip:
-                        self._peers.pop(old_a, None)
-                    peer = PeerState(addr=addr)
-                    self._peers[addr] = peer
-                    self._emit("peer_started", {"ip": addr[0], "port": addr[1]})
-                peer.last_seen = now_ts
-                if not peer.kcp_conv_adopted and len(data) >= KCP_HEADER.size:
-                    conv, cmd, _frg, _wnd, _ts, sn, _una, length = KCP_HEADER.unpack_from(data, 0)
-                    if cmd in (CMD_PUSH, CMD_ACK, CMD_WASK, CMD_WINS) and KCP_HEADER.size + length <= len(data):
-                        peer.kcp_conv_adopted = True
-                        if conv != peer.kcp.conv:
-                            peer.kcp.conv = conv
-                            self._emit(
-                                "kcp_conv_adopted",
-                                {"ip": addr[0], "conv": f"0x{conv:08x}", "cmd": cmd, "sn": sn, "len": length},
-                            )
-                        if cmd == CMD_PUSH and peer.kcp.rcv_nxt == 0 and sn != 0:
-                            self._emit(
-                                "kcp_nonzero_initial_sn",
-                                {"ip": addr[0], "sn": sn, "conv": f"0x{conv:08x}"},
-                            )
-                if peer.kcp.rcv_nxt == 0 and peer.peer_conn_id == 0 and not peer.authenticated and len(data) >= KCP_HEADER.size:
-                    s_conv, s_cmd, _s_frg, _s_wnd, _s_ts, s_sn, _s_una, s_len = KCP_HEADER.unpack_from(data, 0)
-                    if s_conv == peer.kcp.conv and s_cmd == CMD_PUSH and KCP_HEADER.size + s_len <= len(data) and s_sn > 0:
-                        self._peers.pop(addr, None)
-                        prev_drop = self._last_drop_log.get(f"stale:{addr[0]}", 0.0)
-                        if now_ts - prev_drop >= 10.0:
-                            self._last_drop_log[f"stale:{addr[0]}"] = now_ts
-                            self._emit("kcp_stale_session_dropped", {"ip": addr[0], "port": addr[1], "sn": s_sn})
-                        return
-                ack_before = len(peer.kcp._acklist)
-                msgs = peer.kcp.input(data)
-                ack_after = len(peer.kcp._acklist)
-                do_trace = not peer.authenticated and peer.peer_conn_id == 0 and peer.trace_count < 3
-                if do_trace:
-                    peer.trace_count += 1
-                    trace_ev: dict = {
+        try:
+            with self._lock:
+                self._defer_depth += 1
+                try:
+                    self._process_datagram_locked(addr, data)
+                finally:
+                    self._defer_depth -= 1
+        finally:
+            self._flush_deferred_events()
+
+    def _process_datagram_locked(self, addr: Tuple[str, int], data: bytes) -> None:
+        peer = self._peers.get(addr)
+        now_ts = time.time()
+        if peer is None:
+            if len(data) >= KCP_HEADER.size:
+                init_conv, init_cmd, _ifrg, _iwnd, _its, init_sn, _iuna, init_len = KCP_HEADER.unpack_from(data, 0)
+                if len(data) == KCP_HEADER.size and init_cmd == CMD_ACK:
+                    return
+                if (
+                    init_conv == KCP_CONV
+                    and init_cmd == CMD_PUSH
+                    and KCP_HEADER.size + init_len <= len(data)
+                    and init_sn > 0
+                ):
+                    prev_drop = self._last_drop_log.get(f"stale:{addr[0]}", 0.0)
+                    if now_ts - prev_drop >= 10.0:
+                        self._last_drop_log[f"stale:{addr[0]}"] = now_ts
+                        self._emit("kcp_stale_session_dropped", {"ip": addr[0], "port": addr[1], "sn": init_sn})
+                    return
+            stale_same_ip = [
+                a
+                for a, p in self._peers.items()
+                if a[0] == addr[0] and not p.authenticated and p.peer_conn_id == 0
+            ]
+            for old_a in stale_same_ip:
+                self._peers.pop(old_a, None)
+            peer = PeerState(addr=addr)
+            self._peers[addr] = peer
+            self._emit("peer_started", {"ip": addr[0], "port": addr[1]})
+        peer.last_seen = now_ts
+        if not peer.kcp_conv_adopted and len(data) >= KCP_HEADER.size:
+            conv, cmd, _frg, _wnd, _ts, sn, _una, length = KCP_HEADER.unpack_from(data, 0)
+            if cmd in (CMD_PUSH, CMD_ACK, CMD_WASK, CMD_WINS) and KCP_HEADER.size + length <= len(data):
+                peer.kcp_conv_adopted = True
+                if conv != peer.kcp.conv:
+                    peer.kcp.conv = conv
+                    self._emit(
+                        "kcp_conv_adopted",
+                        {"ip": addr[0], "conv": f"0x{conv:08x}", "cmd": cmd, "sn": sn, "len": length},
+                    )
+                if cmd == CMD_PUSH and peer.kcp.rcv_nxt == 0 and sn != 0:
+                    self._emit(
+                        "kcp_nonzero_initial_sn",
+                        {"ip": addr[0], "sn": sn, "conv": f"0x{conv:08x}"},
+                    )
+        if peer.kcp.rcv_nxt == 0 and peer.peer_conn_id == 0 and not peer.authenticated and len(data) >= KCP_HEADER.size:
+            s_conv, s_cmd, _s_frg, _s_wnd, _s_ts, s_sn, _s_una, s_len = KCP_HEADER.unpack_from(data, 0)
+            if s_conv == peer.kcp.conv and s_cmd == CMD_PUSH and KCP_HEADER.size + s_len <= len(data) and s_sn > 0:
+                self._peers.pop(addr, None)
+                prev_drop = self._last_drop_log.get(f"stale:{addr[0]}", 0.0)
+                if now_ts - prev_drop >= 10.0:
+                    self._last_drop_log[f"stale:{addr[0]}"] = now_ts
+                    self._emit("kcp_stale_session_dropped", {"ip": addr[0], "port": addr[1], "sn": s_sn})
+                return
+        ack_before = len(peer.kcp._acklist)
+        msgs = peer.kcp.input(data)
+        ack_after = len(peer.kcp._acklist)
+        do_trace = not peer.authenticated and peer.peer_conn_id == 0 and peer.trace_count < 3
+        if do_trace:
+            peer.trace_count += 1
+            trace_ev: dict = {
+                "ip": addr[0],
+                "port": addr[1],
+                "dgramLen": len(data),
+                "ackAdded": ack_after - ack_before,
+                "msgCount": len(msgs),
+                "rcvNxt": peer.kcp.rcv_nxt,
+                "rcvBufLen": len(peer.kcp._rcv_buf),
+                "rcvQ": len(peer.kcp._rcv_queue),
+            }
+            if len(data) >= KCP_HEADER.size:
+                t_conv, t_cmd, t_frg, t_wnd, t_ts, t_sn, t_una, t_len = KCP_HEADER.unpack_from(data, 0)
+                trace_ev.update(
+                    {
+                        "conv": f"0x{t_conv:08x}",
+                        "cmd": t_cmd,
+                        "frg": t_frg,
+                        "sn": t_sn,
+                        "kcpLen": t_len,
+                    }
+                )
+            else:
+                trace_ev["headHex"] = data[:48].hex()
+            if msgs:
+                trace_ev["msg0Len"] = len(msgs[0])
+                trace_ev["msg0Head"] = msgs[0][:80].hex()
+            self._emit("kcp_rx_trace", trace_ev)
+        is_valid_kcp_ctrl = False
+        if len(data) >= KCP_HEADER.size:
+            c_conv, c_cmd, _c_frg, _c_wnd, _c_ts, _c_sn, _c_una, c_len = KCP_HEADER.unpack_from(data, 0)
+            if (
+                c_conv == peer.kcp.conv
+                and c_cmd in (CMD_ACK, CMD_WASK, CMD_WINS)
+                and KCP_HEADER.size + c_len <= len(data)
+            ):
+                is_valid_kcp_ctrl = True
+        if not msgs and ack_after == ack_before and not is_valid_kcp_ctrl and not peer.authenticated:
+            prev_drop = self._last_drop_log.get(addr[0], 0.0)
+            if now_ts - prev_drop >= 10.0:
+                self._last_drop_log[addr[0]] = now_ts
+                self._emit(
+                    "udp_datagram_ignored",
+                    {
                         "ip": addr[0],
                         "port": addr[1],
-                        "dgramLen": len(data),
-                        "ackAdded": ack_after - ack_before,
-                        "msgCount": len(msgs),
-                        "rcvNxt": peer.kcp.rcv_nxt,
-                        "rcvBufLen": len(peer.kcp._rcv_buf),
-                        "rcvQ": len(peer.kcp._rcv_queue),
-                    }
-                    if len(data) >= KCP_HEADER.size:
-                        t_conv, t_cmd, t_frg, t_wnd, t_ts, t_sn, t_una, t_len = KCP_HEADER.unpack_from(data, 0)
-                        trace_ev.update(
-                            {
-                                "conv": f"0x{t_conv:08x}",
-                                "cmd": t_cmd,
-                                "frg": t_frg,
-                                "sn": t_sn,
-                                "kcpLen": t_len,
-                            }
-                        )
-                    else:
-                        trace_ev["headHex"] = data[:48].hex()
-                    if msgs:
-                        trace_ev["msg0Len"] = len(msgs[0])
-                        trace_ev["msg0Head"] = msgs[0][:80].hex()
-                    self._emit("kcp_rx_trace", trace_ev)
-                is_valid_kcp_ctrl = False
-                if len(data) >= KCP_HEADER.size:
-                    c_conv, c_cmd, _c_frg, _c_wnd, _c_ts, _c_sn, _c_una, c_len = KCP_HEADER.unpack_from(data, 0)
-                    if (
-                        c_conv == peer.kcp.conv
-                        and c_cmd in (CMD_ACK, CMD_WASK, CMD_WINS)
-                        and KCP_HEADER.size + c_len <= len(data)
-                    ):
-                        is_valid_kcp_ctrl = True
-                if not msgs and ack_after == ack_before and not is_valid_kcp_ctrl and not peer.authenticated:
-                    prev_drop = self._last_drop_log.get(addr[0], 0.0)
-                    if now_ts - prev_drop >= 10.0:
-                        self._last_drop_log[addr[0]] = now_ts
-                        self._emit(
-                            "udp_datagram_ignored",
-                            {
-                                "ip": addr[0],
-                                "port": addr[1],
-                                "len": len(data),
-                                "headHex": data[:48].hex(),
-                            },
-                        )
-                for msg in msgs:
+                        "len": len(data),
+                        "headHex": data[:48].hex(),
+                    },
+                )
+        for msg in msgs:
+            try:
+                frames = peer.decoder.feed(msg)
+            except Exception as exc:
+                self._emit("mesh_error", {"error": str(exc)})
+                continue
+            if not frames and len(peer.decoder._buf) > 0 and peer.trace_count <= 3:
+                self._emit(
+                    "mesh_buffered",
+                    {
+                        "ip": addr[0],
+                        "bufLen": len(peer.decoder._buf),
+                        "bufHead": bytes(peer.decoder._buf[:16]).hex(),
+                    },
+                )
+            for mf in frames:
+                if mf.data_type in (DATA_TYPE_PHYSICAL, DATA_TYPE_LOGICAL):
                     try:
-                        frames = peer.decoder.feed(msg)
+                        mc = MiConnectFrame.decode(mf.payload)
                     except Exception as exc:
-                        self._emit("mesh_error", {"error": str(exc)})
+                        self._emit("netbus_decode_error", {"error": str(exc)})
                         continue
-                    if not frames and len(peer.decoder._buf) > 0 and peer.trace_count <= 3:
+                    if mc.physical is None and not mc.logical:
                         self._emit(
-                            "mesh_buffered",
+                            "netbus_empty_frame",
                             {
                                 "ip": addr[0],
-                                "bufLen": len(peer.decoder._buf),
-                                "bufHead": bytes(peer.decoder._buf[:16]).hex(),
+                                "payloadLen": len(mf.payload),
+                                "payloadHead": mf.payload[:64].hex(),
                             },
                         )
-                    for mf in frames:
-                        if mf.data_type in (DATA_TYPE_PHYSICAL, DATA_TYPE_LOGICAL):
-                            try:
-                                mc = MiConnectFrame.decode(mf.payload)
-                            except Exception as exc:
-                                self._emit("netbus_decode_error", {"error": str(exc)})
-                                continue
-                            if mc.physical is None and not mc.logical:
-                                self._emit(
-                                    "netbus_empty_frame",
-                                    {
-                                        "ip": addr[0],
-                                        "payloadLen": len(mf.payload),
-                                        "payloadHead": mf.payload[:64].hex(),
-                                    },
-                                )
-                            if mc.physical is not None:
-                                self._handle_physical(peer, mc.physical)
-                            for lf in mc.logical:
-                                self._handle_logical(peer, lf)
-                        elif mf.data_type in (DATA_TYPE_ENCRYPTED_PAYLOAD, DATA_TYPE_FLAGGED_PAYLOAD):
-                            self._handle_user_payload(peer, mf.data_type, mf.payload, raw_control=mf.raw_control)
-                        else:
-                            self._emit(
-                                "mesh_unhandled_type",
-                                {
-                                    "ip": addr[0],
-                                    "rawControl": f"0x{mf.raw_control:02x}",
-                                    "dataType": mf.data_type,
-                                    "payloadLen": len(mf.payload),
-                                    "payloadHead": mf.payload[:64].hex(),
-                                },
-                            )
-            finally:
-                self._defer_depth -= 1
-        self._flush_deferred_events()
+                    if mc.physical is not None:
+                        self._handle_physical(peer, mc.physical)
+                    for lf in mc.logical:
+                        self._handle_logical(peer, lf)
+                elif mf.data_type in (DATA_TYPE_ENCRYPTED_PAYLOAD, DATA_TYPE_FLAGGED_PAYLOAD):
+                    self._handle_user_payload(peer, mf.data_type, mf.payload, raw_control=mf.raw_control)
+                else:
+                    self._emit(
+                        "mesh_unhandled_type",
+                        {
+                            "ip": addr[0],
+                            "rawControl": f"0x{mf.raw_control:02x}",
+                            "dataType": mf.data_type,
+                            "payloadLen": len(mf.payload),
+                            "payloadHead": mf.payload[:64].hex(),
+                        },
+                    )
+
+    def _prune_stale_peers_locked(self, now_wall: float) -> List[str]:
+        expired_ips: List[str] = []
+        stale: List[Tuple[str, int]] = []
+        for a, p in self._peers.items():
+            effective_last = p.last_seen
+            for ls in p.logical.values():
+                if ls.dfs_endpoint is not None and ls.dfs_endpoint.last_activity > effective_last:
+                    effective_last = ls.dfs_endpoint.last_activity
+            limit = self._auth_idle_timeout if (p.authenticated or p.peer_conn_id != 0) else self._unauth_idle_timeout
+            if now_wall - effective_last > limit:
+                stale.append(a)
+        for a in stale:
+            p = self._peers.pop(a)
+            for ls in p.logical.values():
+                if ls.dfs_endpoint:
+                    ls.dfs_endpoint.stop()
+                if ls.rpc_service:
+                    ls.rpc_service.close()
+            p.logical.clear()
+            expired_ips.append(a[0])
+        return expired_ips
 
     def _run(self) -> None:
         assert self._sock is not None
@@ -1016,20 +1060,7 @@ class HyperVaultUdpServer:
                             self._send_user_payload(peer, ls, out)
                 if now_wall - last_prune >= 5.0:
                     last_prune = now_wall
-                    stale = [
-                        a
-                        for a, p in self._peers.items()
-                        if now_wall - p.last_seen > (90.0 if (p.authenticated or p.peer_conn_id != 0) else 15.0)
-                    ]
-                    for a in stale:
-                        p = self._peers.pop(a)
-                        for ls in p.logical.values():
-                            if ls.dfs_endpoint:
-                                ls.dfs_endpoint.stop()
-                            if ls.rpc_service:
-                                ls.rpc_service.close()
-                        p.logical.clear()
-                        expired_ips.append(a[0])
+                    expired_ips = self._prune_stale_peers_locked(now_wall)
 
                 for peer in list(self._peers.values()):
                     for dg in peer.kcp.update(now_ms):

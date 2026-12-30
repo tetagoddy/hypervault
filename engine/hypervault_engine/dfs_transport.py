@@ -416,12 +416,15 @@ class DfsDataEndpoint:
         packet_handler: Optional[Callable[[bytes], List[bytes]]] = None,
         async_packet_handler: Optional[Callable[[bytes, Callable[[bytes], None]], List[bytes]]] = None,
         on_event: Optional[Callable[[str, dict], None]] = None,
+        on_activity: Optional[Callable[[], None]] = None,
         conv: int = KCP_CONV,
     ) -> None:
         self._peer_ip = peer_ip
         self._packet_handler = packet_handler
         self._async_packet_handler = async_packet_handler
         self._on_event = on_event
+        self._on_activity = on_activity
+        self.last_activity: float = time.time()
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._socket.bind(("0.0.0.0", 0))
         self._socket.setblocking(False)
@@ -469,6 +472,12 @@ class DfsDataEndpoint:
                     return
                 if self._peer_ip and addr[0] != self._peer_ip:
                     continue
+                self.last_activity = time.time()
+                if self._on_activity is not None:
+                    try:
+                        self._on_activity()
+                    except Exception:
+                        pass
                 if self._peer_addr is None:
                     self._peer_addr = addr
                 msgs = self._kcp.input(data)
