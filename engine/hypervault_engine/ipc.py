@@ -157,10 +157,13 @@ class EngineController:
                 sess = load_encrypted_session(self.session_path, self._master_key)
                 self._session = sess
                 if not self._identity.has_certs:
-                    refreshed = refresh_session(sess)
-                    save_encrypted_session(self.session_path, refreshed, self._master_key)
-                    self._session = refreshed
-                    enroll_certificates(self._identity, refreshed)
+                    try:
+                        enroll_certificates(self._identity, sess)
+                    except Exception:
+                        refreshed = refresh_session(sess)
+                        save_encrypted_session(self.session_path, refreshed, self._master_key)
+                        self._session = refreshed
+                        enroll_certificates(self._identity, refreshed)
                 self._start_network()
                 self.emit("ready", self.status_dict())
                 return

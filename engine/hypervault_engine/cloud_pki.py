@@ -330,6 +330,37 @@ def load_or_create_identity(identity_dir: Path, device_type: int = NAS_DEVICE_TY
     )
 
 
+def extract_cert_pem(resp: Dict[str, object], label: str) -> bytes:
+    """Extracts and validates a PEM certificate from Xiaomi Cloud PKI RPC responses.
+
+    Live endpoints return `{"code": 0, "result": {"cert": "-----BEGIN CERTIFICATE-----..."}}`,
+    while some older/mocked variants may return `result` directly as a PEM string.
+    """
+    code = int(resp.get("code", -1))
+    if code != 0:
+        raise CloudPKIError(f"{label} failed (code={code})")
+    res = resp.get("result")
+    text = ""
+    if isinstance(res, dict):
+        for key in ("cert", "lv2Cert", "certPem", "data"):
+            val = res.get(key)
+            if isinstance(val, str) and val.strip():
+                text = val
+                break
+    elif isinstance(res, str) and res.strip():
+        text = res
+    if not text:
+        raise CloudPKIError(f"{label} missing cert field (code={code})")
+    if "\\n" in text and "\n" not in text:
+        text = text.replace("\\n", "\n")
+    pem = text.strip().encode("ascii") + b"\n"
+    try:
+        x509.load_pem_x509_certificate(pem)
+    except Exception as exc:
+        raise CloudPKIError(f"{label} returned invalid PEM certificate") from exc
+    return pem
+
+
 def enroll_certificates(
     identity: DeviceIdentity,
     passport_session: PassportSession,
@@ -341,10 +372,7 @@ def enroll_certificates(
     r2 = call_miot_rpc(
         passport_session, URI_CERT2, {}, http_session=http_session, origin=origin
     )
-    if int(r2.get("code", -1)) != 0 or not isinstance(r2.get("result"), str):
-        raise CloudPKIError(f"lv2Cert failed (code={r2.get('code')})")
-    cert2_pem = str(r2["result"]).strip().encode("ascii") + b"\n"
-    x509.load_pem_x509_certificate(cert2_pem)
+    cert2_pem = extract_cert_pem(r2, "lv2Cert")
 
     csr_pem = create_csr_pem(
         passport_session.user_id,
@@ -356,10 +384,7 @@ def enroll_certificates(
     r3 = call_miot_rpc(
         passport_session, URI_CERT3, payload, http_session=http_session, origin=origin
     )
-    if int(r3.get("code", -1)) != 0 or not isinstance(r3.get("result"), str):
-        raise CloudPKIError(f"lyra/getCert failed (code={r3.get('code')})")
-    cert3_pem = str(r3["result"]).strip().encode("ascii") + b"\n"
-    x509.load_pem_x509_certificate(cert3_pem)
+    cert3_pem = extract_cert_pem(r3, "lyra/getCert")
 
     cert2_path = identity.root / "cert2.pem"
     cert3_path = identity.root / "cert3.pem"

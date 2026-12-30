@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
-import { Copy, Loader2, RefreshCw, X } from 'lucide-react';
+import { AlertCircle, Copy, Loader2, RefreshCw, X } from 'lucide-react';
 import { AccountView, apiFetch, copyToClipboard } from '../api';
 
 export function QRModal({
@@ -113,6 +113,11 @@ export function QRModal({
         {qrValue ? (
           <div className="qr-box">
             <QRCodeSVG value={qrValue} size={196} level="M" />
+          </div>
+        ) : !refreshing && account.qr.state === 'failed' ? (
+          <div className="qr-skeleton">
+            <AlertCircle size={26} style={{ color: 'var(--danger)' }} />
+            <span style={{ fontSize: 12.5 }}>授权或证书签发未完成</span>
           </div>
         ) : (
           <div className="qr-skeleton">
