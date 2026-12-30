@@ -13,6 +13,20 @@ const EVENT_LABELS: Record<string, string> = {
   certs_enrolled: '设备互联证书已签发',
   qr_cancelled: '已取消扫码',
   qr_failed: '扫码登录未完成',
+  mdns_started: 'mDNS 局域网广播已启动',
+  listener_started: 'KCP 控制端口已监听',
+  peer_started: '发现手机建立 UDP 会话',
+  peer_synced: '手机物理连接同步完成',
+  peer_disconnected: '手机已主动断开连接',
+  peer_expired: '手机会话超时已清理',
+  account_pair_complete: 'AccountPair 双向认证成功',
+  cached_key_fallback_fresh: '重连触发全新双向认证',
+  networking_sync_replied: '已交换设备互联信息',
+  dfs_data_endpoint_ready: 'DFS 数据通道端口就绪',
+  rpc_init: '智能存储服务初始化成功',
+  rpc_path: '已下发备份目录与磁盘容量',
+  rpc_checksum: '已完成文件 MD5 校验响应',
+  cloud_device_deleted: '已从小米云端移除设备',
 };
 
 export function DiagnosticsPage({

@@ -4,7 +4,7 @@ name: hypervault-macvlan
 # Adjust parent interface (e.g. eth0 / ovs_eth0), subnet, gateway, and ipv4_address.
 services:
   hypervault:
-    image: hypervault:0.3.0
+    image: hypervault:0.3.1
     container_name: hypervault
     restart: unless-stopped
     stop_grace_period: 30s

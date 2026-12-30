@@ -16,5 +16,11 @@ func TestManagerProbeAndGracefulDegrade(t *testing.T) {
 	if mgr.IsSourceActive(t.TempDir()) {
 		t.Fatal("expected no active source")
 	}
+	if _, err := mgr.ArmRestore("a1", t.TempDir(), "111111111111", "../../evil", "snap1", t.TempDir()); err == nil {
+		t.Fatal("expected invalid targetDeviceId rejected")
+	}
+	if _, err := mgr.ArmRestore("a1", t.TempDir(), "111111111111", "aabbccddeeff", "../bad", t.TempDir()); err == nil {
+		t.Fatal("expected invalid snapshotName rejected")
+	}
 	mgr.Shutdown()
 }

@@ -399,6 +399,8 @@ class MdnsAdvertiser:
                 self._directed_targets = normalize_directed_targets(directed_targets)
             if state_version is not None:
                 self._state_version = state_version
+        if self._mcast_sock is not None:
+            self._broadcast(self._build_packet())
 
     def _build_packet(self) -> bytes:
         with self._lock:

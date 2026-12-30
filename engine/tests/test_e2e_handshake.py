@@ -335,6 +335,33 @@ def test_full_hyperos4_loopback_handshake_and_dfs_rpc(tmp_path):
                 }
             )[0]
             assert md5["result"] == hashlib.md5(sample_data).hexdigest()
+
+            # 6. Send CachedKey SyncInfo -> server must always reply with fresh SyncInfo
+            cached_sync = SyncInfo(
+                service_name=NETWORKING_SERVICE_NAME,
+                uid_feature_wire=build_uid_feature(uid),
+                cached_inner_wire=b"\x00" * 32,
+            )
+            lf_cached = LogiConnFrame(
+                local_id=2,
+                remote_id=0,
+                logical_connection_id=2,
+                encrypted=False,
+                inner_wire=LogiConnInnerFrame(frame_type=LOGI_SYNC_INFO, sync_info_wire=cached_sync.encode()).encode(),
+            )
+            cached_rep = _exchange(
+                sock, kcp, dec, server_addr, encode_mesh(DATA_TYPE_CONTROL, MiConnectFrame(logical=[lf_cached]).encode())
+            )
+            assert MiConnectFrame.decode(cached_rep[0].payload).logical[0].inner_wire
+
+            # 7. Physical disconnect removes peer from peer_summaries
+            assert len(server.peer_summaries()) == 1
+            dc_mc = MiConnectFrame(
+                version=0,
+                physical=PhysConnFrame(connection_id=101, frame_type=6, disconnect_ts=int(time.time() * 1000)),
+            )
+            _exchange(sock, kcp, dec, server_addr, encode_mesh(DATA_TYPE_CONTROL, dc_mc.encode()))
+            assert server.peer_summaries() == []
         finally:
             dsock.close()
     finally:

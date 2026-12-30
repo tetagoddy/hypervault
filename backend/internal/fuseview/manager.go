@@ -6,11 +6,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
 
-var ErrFuseUnavailable = errors.New("FUSE (/dev/fuse) is not available in this environment")
+var (
+	ErrFuseUnavailable = errors.New("FUSE (/dev/fuse) is not available in this environment")
+	deviceIDRe         = regexp.MustCompile(`^[0-9a-fA-F]{8,16}$`)
+)
 
 // Task describes an active cross-device read-only restore mount.
 type Task struct {
@@ -25,8 +30,9 @@ type Task struct {
 }
 
 type activeMount struct {
-	task    Task
-	unmount func() error
+	task             Task
+	accountBackupDir string
+	unmount          func() error
 }
 
 // Manager supervises read-only cross-device FUSE restore views and gracefully
@@ -63,7 +69,87 @@ func (m *Manager) List() []Task {
 	return out
 }
 
+func validateTargetDeviceID(id string) (string, error) {
+	clean := strings.ToLower(strings.TrimSpace(id))
+	if !deviceIDRe.MatchString(clean) {
+		return "", errors.New("targetDeviceId must be 8-16 hex characters")
+	}
+	return clean, nil
+}
+
+func validateSnapshotName(name string) (string, error) {
+	clean := strings.TrimSpace(name)
+	if clean == "" || len(clean) > 128 {
+		return "", errors.New("invalid snapshotName")
+	}
+	if clean == "." || clean == ".." || strings.ContainsAny(clean, "/\\\x00") || strings.Contains(clean, "..") {
+		return "", errors.New("snapshotName contains invalid path characters")
+	}
+	return clean, nil
+}
+
+func detectBackupKindDir(sourcePath string) string {
+	parent := filepath.Base(filepath.Dir(sourcePath))
+	if parent == ".AppBackup" {
+		return ".AppBackup"
+	}
+	return ".AllBackup"
+}
+
+func (m *Manager) writeActivePointerLocked(accountID, accountBackupDir string) error {
+	restoreRoot := filepath.Join(accountBackupDir, "backups", ".restore")
+	pointerPath := filepath.Join(restoreRoot, "active.json")
+	targets := make(map[string]Task)
+	latest := ""
+	for _, am := range m.mounts {
+		if am.task.AccountID == accountID {
+			targets[am.task.TargetDeviceID] = am.task
+			latest = am.task.TargetDeviceID
+		}
+	}
+	if len(targets) == 0 {
+		_ = os.Remove(pointerPath)
+		return nil
+	}
+	payload := struct {
+		TargetDeviceID string          `json:"targetDeviceId"`
+		Targets        map[string]Task `json:"targets"`
+	}{
+		TargetDeviceID: latest,
+		Targets:        targets,
+	}
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := pointerPath + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, pointerPath)
+}
+
+func cleanupEmptyDirs(startPath, stopAt string) {
+	cur := filepath.Clean(startPath)
+	root := filepath.Clean(stopAt)
+	for cur != root && strings.HasPrefix(cur, root+string(os.PathSeparator)) {
+		if err := os.Remove(cur); err != nil {
+			break
+		}
+		cur = filepath.Dir(cur)
+	}
+}
+
 func (m *Manager) ArmRestore(accountID, accountBackupDir, sourceDeviceID, targetDeviceID, snapshotName, sourcePath string) (Task, error) {
+	cleanTargetID, err := validateTargetDeviceID(targetDeviceID)
+	if err != nil {
+		return Task{}, err
+	}
+	cleanSnapName, err := validateSnapshotName(snapshotName)
+	if err != nil {
+		return Task{}, err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.available {
@@ -71,21 +157,24 @@ func (m *Manager) ArmRestore(accountID, accountBackupDir, sourceDeviceID, target
 	}
 
 	restoreRoot := filepath.Join(accountBackupDir, "backups", ".restore")
-	mountPath := filepath.Join(restoreRoot, targetDeviceID, ".AllBackup", snapshotName)
+	kindDir := detectBackupKindDir(sourcePath)
+	mountPath := filepath.Join(restoreRoot, cleanTargetID, kindDir, cleanSnapName)
 	if err := os.MkdirAll(mountPath, 0o755); err != nil {
 		return Task{}, err
 	}
 
 	// Ensure no conflicting mount exists for this target device.
 	for id, existing := range m.mounts {
-		if existing.task.AccountID == accountID && existing.task.TargetDeviceID == targetDeviceID {
+		if existing.task.AccountID == accountID && existing.task.TargetDeviceID == cleanTargetID {
 			_ = existing.unmount()
+			cleanupEmptyDirs(existing.task.MountPath, restoreRoot)
 			delete(m.mounts, id)
 		}
 	}
 
-	unmountFn, err := mountReadOnlySnapshot(mountPath, snapshotName, sourcePath)
+	unmountFn, err := mountReadOnlySnapshot(mountPath, cleanSnapName, sourcePath)
 	if err != nil {
+		cleanupEmptyDirs(mountPath, restoreRoot)
 		return Task{}, err
 	}
 
@@ -94,26 +183,24 @@ func (m *Manager) ArmRestore(accountID, accountBackupDir, sourceDeviceID, target
 		TaskID:         taskID,
 		AccountID:      accountID,
 		SourceDeviceID: sourceDeviceID,
-		TargetDeviceID: targetDeviceID,
-		SnapshotName:   snapshotName,
+		TargetDeviceID: cleanTargetID,
+		SnapshotName:   cleanSnapName,
 		SourcePath:     sourcePath,
 		MountPath:      mountPath,
 		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
 	}
 
-	pointerPath := filepath.Join(restoreRoot, "active.json")
-	raw, _ := json.MarshalIndent(task, "", "  ")
-	tmp := pointerPath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	m.mounts[taskID] = &activeMount{
+		task:             task,
+		accountBackupDir: accountBackupDir,
+		unmount:          unmountFn,
+	}
+	if err := m.writeActivePointerLocked(accountID, accountBackupDir); err != nil {
+		delete(m.mounts, taskID)
 		_ = unmountFn()
+		cleanupEmptyDirs(mountPath, restoreRoot)
 		return Task{}, err
 	}
-	if err := os.Rename(tmp, pointerPath); err != nil {
-		_ = unmountFn()
-		return Task{}, err
-	}
-
-	m.mounts[taskID] = &activeMount{task: task, unmount: unmountFn}
 	return task, nil
 }
 
@@ -126,8 +213,9 @@ func (m *Manager) StopRestore(taskID, accountBackupDir string) error {
 	}
 	err := am.unmount()
 	delete(m.mounts, taskID)
-	pointer := filepath.Join(accountBackupDir, "backups", ".restore", "active.json")
-	_ = os.Remove(pointer)
+	restoreRoot := filepath.Join(accountBackupDir, "backups", ".restore")
+	cleanupEmptyDirs(am.task.MountPath, restoreRoot)
+	_ = m.writeActivePointerLocked(am.task.AccountID, accountBackupDir)
 	return err
 }
 
@@ -148,6 +236,8 @@ func (m *Manager) Shutdown() {
 	defer m.mu.Unlock()
 	for id, am := range m.mounts {
 		_ = am.unmount()
+		restoreRoot := filepath.Join(am.accountBackupDir, "backups", ".restore")
+		cleanupEmptyDirs(am.task.MountPath, restoreRoot)
 		delete(m.mounts, id)
 	}
 }

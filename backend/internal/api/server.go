@@ -1192,5 +1192,12 @@ func (s *Server) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	if req.AuthRequired {
+		finalUser := s.cfg.GetSettings().WebUser
+		if finalUser == "" {
+			finalUser = "admin"
+		}
+		_ = s.auth.SetCookie(w, finalUser)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

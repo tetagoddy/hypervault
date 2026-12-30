@@ -99,6 +99,9 @@ type runtime struct {
 	rxRate        uint64
 	txRate        uint64
 	lastSample    time.Time
+	stopCh        chan struct{}
+	stopOnce      sync.Once
+	cloudDelCh    chan struct{}
 }
 
 // Manager concurrently supervises multiple Xiaomi accounts, each with isolated
@@ -279,17 +282,58 @@ func (m *Manager) startAccount(rec Record) error {
 		smb:        smbInst,
 		qr:         QRState{State: "idle"},
 		lastSample: time.Now(),
+		stopCh:     make(chan struct{}),
+		cloudDelCh: make(chan struct{}, 1),
 	}
 
 	m.mu.Lock()
 	m.runtimes[rec.ID] = rt
 	m.mu.Unlock()
 
-	m.launchEngine(rt, kcpPort)
+	go m.superviseEngine(rt, kcpPort)
 	return nil
 }
 
-func (m *Manager) launchEngine(rt *runtime, kcpPort int) {
+func (m *Manager) superviseEngine(rt *runtime, kcpPort int) {
+	backoff := time.Second
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-rt.stopCh:
+			return
+		default:
+		}
+		waitCh := m.launchEngine(rt, kcpPort)
+		if waitCh != nil {
+			err := <-waitCh
+			select {
+			case <-m.stopCh:
+				return
+			case <-rt.stopCh:
+				return
+			default:
+			}
+			if err != nil {
+				m.diag.Warn("engine", rt.rec.ID, fmt.Sprintf("Protocol engine exited (%v), restarting", err), nil)
+			} else {
+				m.diag.Warn("engine", rt.rec.ID, "Protocol engine stopped unexpectedly, restarting", nil)
+			}
+		}
+		select {
+		case <-m.stopCh:
+			return
+		case <-rt.stopCh:
+			return
+		case <-time.After(backoff):
+			if backoff < 15*time.Second {
+				backoff *= 2
+			}
+		}
+	}
+}
+
+func (m *Manager) launchEngine(rt *runtime, kcpPort int) <-chan error {
 	backupRoot := filepath.Join(m.cfg.BackupDir, rt.rec.StorageDirName)
 	args := []string{
 		"-m", "hypervault_engine.cli",
@@ -315,21 +359,21 @@ func (m *Manager) launchEngine(rt *runtime, kcpPort int) {
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		m.diag.Error("engine", rt.rec.ID, "stdin pipe failed", map[string]any{"error": err.Error()})
-		return
+		return nil
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		m.diag.Error("engine", rt.rec.ID, "stdout pipe failed", map[string]any{"error": err.Error()})
-		return
+		return nil
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		m.diag.Error("engine", rt.rec.ID, "stderr pipe failed", map[string]any{"error": err.Error()})
-		return
+		return nil
 	}
 	if err := cmd.Start(); err != nil {
 		m.diag.Error("engine", rt.rec.ID, "Failed to start Python protocol engine", map[string]any{"error": err.Error()})
-		return
+		return nil
 	}
 
 	rt.mu.Lock()
@@ -338,6 +382,7 @@ func (m *Manager) launchEngine(rt *runtime, kcpPort int) {
 	rt.engineRunning = true
 	rt.mu.Unlock()
 
+	done := make(chan error, 1)
 	go m.readEngineStdout(rt, stdout)
 	go m.readEngineStderr(rt, stderr)
 	go func() {
@@ -345,10 +390,9 @@ func (m *Manager) launchEngine(rt *runtime, kcpPort int) {
 		rt.mu.Lock()
 		rt.engineRunning = false
 		rt.mu.Unlock()
-		if err != nil {
-			m.diag.Warn("engine", rt.rec.ID, fmt.Sprintf("Protocol engine exited: %v", err), nil)
-		}
+		done <- err
 	}()
+	return done
 }
 
 func (m *Manager) sendCmd(rt *runtime, cmd map[string]any) error {
@@ -438,6 +482,11 @@ func (m *Manager) handleEngineEvent(rt *runtime, event string, data map[string]a
 	case "qr_failed":
 		errStr, _ := data["error"].(string)
 		rt.qr = QRState{Active: false, State: "failed", Error: errStr}
+	case "cloud_device_deleted":
+		select {
+		case rt.cloudDelCh <- struct{}{}:
+		default:
+		}
 	}
 	rt.mu.Unlock()
 
@@ -604,6 +653,18 @@ func (m *Manager) Delete(id string, deleteData bool) error {
 	delete(m.runtimes, id)
 	err := m.saveIndexLocked()
 	m.mu.Unlock()
+
+	rt.stopOnce.Do(func() { close(rt.stopCh) })
+	rt.mu.RLock()
+	authed := rt.authenticated
+	rt.mu.RUnlock()
+	if authed {
+		_ = m.sendCmd(rt, map[string]any{"cmd": "delete_cloud_device"})
+		select {
+		case <-rt.cloudDelCh:
+		case <-time.After(2 * time.Second):
+		}
+	}
 
 	_ = m.sendCmd(rt, map[string]any{"cmd": "shutdown"})
 	if rt.cmd != nil && rt.cmd.Process != nil {

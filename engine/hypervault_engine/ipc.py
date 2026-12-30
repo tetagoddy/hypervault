@@ -103,6 +103,18 @@ class EngineController:
         self.version_path.write_text(json.dumps({"version": cur}), encoding="utf-8")
         return cur
 
+    def _on_udp_event(self, event: str, data: Optional[dict] = None) -> None:
+        self.emit(event, data)
+        if event in (
+            "peer_started",
+            "peer_synced",
+            "account_pair_complete",
+            "networking_sync_replied",
+            "peer_disconnected",
+            "peer_expired",
+        ):
+            self.emit("status", self.status_dict())
+
     def _start_network(self) -> None:
         if self._paused or self._session is None or not self._identity.has_certs:
             return
@@ -116,7 +128,7 @@ class EngineController:
             display_name=self.display_name,
             storage=self._storage,
             state_version=ver,
-            on_event=self.emit,
+            on_event=self._on_udp_event,
         )
         self._udp.start()
         self._mdns = MdnsAdvertiser(

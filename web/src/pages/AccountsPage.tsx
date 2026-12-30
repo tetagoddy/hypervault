@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Copy, Edit3, Pause, Play, Plus, QrCode, Trash2, X } from 'lucide-react';
-import { AccountView, apiFetch, copyToClipboard, formatBytes } from '../api';
+import { Copy, Edit3, FolderOpen, Pause, Play, Plus, QrCode, Trash2, X } from 'lucide-react';
+import { AccountStorageItem, AccountView, apiFetch, copyToClipboard, formatBytes } from '../api';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { QRModal } from '../components/QRModal';
 
@@ -8,14 +8,18 @@ const IPV4_RE = /^(\d{1,3}\.){3}\d{1,3}$/;
 
 export function AccountsPage({
   accounts,
+  accountStorage,
   autoQRId,
   onClearAutoQR,
+  onViewBackups,
   onRefresh,
   notify,
 }: {
   accounts: AccountView[];
+  accountStorage: AccountStorageItem[];
   autoQRId: string | null;
   onClearAutoQR: () => void;
+  onViewBackups: (accountId: string) => void;
   onRefresh: () => Promise<void>;
   notify: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
@@ -297,6 +301,15 @@ export function AccountsPage({
               <div className="row">
                 <button className="btn btn-primary btn-sm" onClick={() => void startQR(acct.id)}>
                   <QrCode size={13} /> {acct.authenticated ? '重新扫码' : '扫码绑定'}
+                </button>
+                <button className="btn btn-sm" onClick={() => onViewBackups(acct.id)}>
+                  <FolderOpen size={13} />
+                  {(() => {
+                    const st = accountStorage.find((x) => x.accountId === acct.id);
+                    return st && st.snapshotCount > 0
+                      ? `备份 (${st.snapshotCount} · ${formatBytes(st.bytes)})`
+                      : '查看备份';
+                  })()}
                 </button>
                 <button className="btn btn-sm" disabled={busyAcct === acct.id} onClick={() => void togglePause(acct)}>
                   {acct.paused ? <Play size={13} /> : <Pause size={13} />}

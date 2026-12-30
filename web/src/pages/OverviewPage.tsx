@@ -45,6 +45,13 @@ export function OverviewPage({
   const hasAuth = accounts.some((a) => a.authenticated);
   const hasSnaps = snapshots.length > 0;
 
+  const onCardKey = (p: Page) => (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onNavigate(p);
+    }
+  };
+
   return (
     <div className="hv-page">
       <div className="page-header">
@@ -92,7 +99,7 @@ export function OverviewPage({
 
       {/* Interactive HyperOS KPI Tiles */}
       <div className="grid-4 hv-stagger" style={{ marginBottom: 16 }}>
-        <div className="card hv-card-clickable" onClick={() => onNavigate('accounts')} role="button" tabIndex={0}>
+        <div className="card hv-card-clickable" onClick={() => onNavigate('accounts')} onKeyDown={onCardKey('accounts')} role="button" tabIndex={0}>
           <div className="stat-label">
             <span>在线手机</span>
             <ChevronRight size={14} style={{ color: 'var(--muted)' }} />
@@ -101,7 +108,7 @@ export function OverviewPage({
           <div className="stat-sub">已绑定 {accounts.filter((a) => a.authenticated).length} / {accounts.length} 个账号</div>
         </div>
 
-        <div className="card hv-card-clickable" onClick={() => onNavigate('backups')} role="button" tabIndex={0}>
+        <div className="card hv-card-clickable" onClick={() => onNavigate('backups')} onKeyDown={onCardKey('backups')} role="button" tabIndex={0}>
           <div className="stat-label">
             <span>备份快照</span>
             <ChevronRight size={14} style={{ color: 'var(--muted)' }} />
@@ -110,7 +117,7 @@ export function OverviewPage({
           <div className="stat-sub">点击浏览、校验与下载</div>
         </div>
 
-        <div className="card hv-card-clickable" onClick={() => onNavigate('trash')} role="button" tabIndex={0}>
+        <div className="card hv-card-clickable" onClick={() => onNavigate('trash')} onKeyDown={onCardKey('trash')} role="button" tabIndex={0}>
           <div className="stat-label">
             <span>回收站</span>
             <ChevronRight size={14} style={{ color: 'var(--muted)' }} />
@@ -119,7 +126,7 @@ export function OverviewPage({
           <div className="stat-sub">暂存占用 {formatBytes(overview?.trashBytes ?? 0)}</div>
         </div>
 
-        <div className="card hv-card-clickable" onClick={() => onNavigate('diagnostics')} role="button" tabIndex={0}>
+        <div className="card hv-card-clickable" onClick={() => onNavigate('diagnostics')} onKeyDown={onCardKey('diagnostics')} role="button" tabIndex={0}>
           <div className="stat-label">
             <span>当前传输</span>
             <ChevronRight size={14} style={{ color: 'var(--muted)' }} />
@@ -132,7 +139,7 @@ export function OverviewPage({
       {/* Sparkline + HyperOS Storage Ring */}
       <div className="grid-2 hv-stagger" style={{ marginBottom: 16 }}>
         <div className="card">
-          <h3 className="card-title">实时传输趋势（最近 60 秒）</h3>
+          <h3 className="card-title">实时传输趋势（最近 3 分钟）</h3>
           <Sparkline samples={rateHistory} />
         </div>
 

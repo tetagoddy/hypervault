@@ -37,21 +37,37 @@ export function SettingsPage({
   const [savingGeneral, setSavingGeneral] = useState(false);
   const [testingHook, setTestingHook] = useState(false);
   const [savingAuth, setSavingAuth] = useState(false);
+  const [savedSig, setSavedSig] = useState('');
   const hookUrlRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     void apiFetch<SettingsData>('/api/v1/settings')
       .then((s) => {
+        const cidrText = (s.allowCidrs || []).join('\n');
+        const warnGb = s.lowSpaceWarnGb ?? 50;
+        const wh = s.webhook || {
+          enabled: false,
+          url: '',
+          preset: 'generic' as const,
+          onBackupDone: true,
+          onRetentionRun: true,
+          onLowSpace: true,
+        };
         setDisplayName(s.displayName);
-        setCidrs((s.allowCidrs || []).join('\n'));
-        setLowSpaceWarnGb(s.lowSpaceWarnGb ?? 50);
-        if (s.webhook) setWebhook(s.webhook);
+        setCidrs(cidrText);
+        setLowSpaceWarnGb(warnGb);
+        setWebhook(wh);
         setWebUser(s.webUser || 'admin');
         setAuthReq(s.authRequired);
         setPaths({ dataDir: s.dataDir, backupDir: s.backupDir, runDir: s.runDir });
+        setSavedSig(JSON.stringify({ displayName: s.displayName, cidrs: cidrText, lowSpaceWarnGb: warnGb, webhook: wh }));
       })
       .catch((e: unknown) => notify('err', e instanceof Error ? e.message : '加载设置失败'));
   }, [notify]);
+
+  const dirty =
+    savedSig !== '' &&
+    savedSig !== JSON.stringify({ displayName, cidrs, lowSpaceWarnGb, webhook });
 
   const saveGeneralAndWebhook = async () => {
     const cidrList = cidrs.split(/\s+/).filter(Boolean);
@@ -74,6 +90,7 @@ export function SettingsPage({
         }),
       });
       await onRefreshCore();
+      setSavedSig(JSON.stringify({ displayName, cidrs, lowSpaceWarnGb, webhook }));
       notify('ok', syncAccounts ? '设置已保存并同步到所有账号' : '设置已保存');
     } catch (e: unknown) {
       notify('err', e instanceof Error ? e.message : '保存失败');
@@ -86,7 +103,10 @@ export function SettingsPage({
     <div className="hv-page">
       <div className="page-header">
         <div>
-          <h1 className="page-title">系统设置</h1>
+          <div className="row" style={{ gap: 10 }}>
+            <h1 className="page-title">系统设置</h1>
+            {dirty && <span className="badge badge-warn">有未保存改动</span>}
+          </div>
           <p className="page-desc">调整广播名称、外观主题、空间提醒、消息推送与访问安全。</p>
         </div>
       </div>

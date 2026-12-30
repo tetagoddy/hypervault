@@ -9,7 +9,7 @@
 - **Synology Windows-ACL Immune**: Every private `smbd` runtime directory (`lock/msg.sock`, `private`, `state`, `cache`, `ncalrpc`, `smbpasswd`) lives strictly inside container-internal `/run/hypervault/`, eliminating `msg.sock has 0755 should be 0700` failures on DSM shared folders.
 - **Cross-Device Read-Only FUSE Restore**: Powered by `go-fuse/v2` when `/dev/fuse` is available; gracefully degrades when absent.
 - **Native Chunk Verification & Streaming ZIP**: Verifies HyperOS `.bak.000/.001...` and `.zip.000` chunked backups without merging or duplicating data on disk. Streams ZIP downloads directly without temp files.
-- **Modern Embedded Web UI**: Original React + TypeScript UI embedded via Go `embed`, featuring dark/light themes, original SVG brand icon, QR login modal, live SSE diagnostic logs, recycle bin, scheduled retention pruning, and built-in login authentication.
+- **Modern Embedded Web UI**: Original React + TypeScript UI (HyperOS-inspired design, light/dark/system themes) embedded via Go `embed`, featuring live throughput chart, storage ring, inline image/XML preview, snapshot pin protection & notes, one-click system self-test, Webhook notifications, live SSE diagnostic logs, recycle bin, scheduled retention pruning, and built-in login authentication.
 
 ## Quick Start
 

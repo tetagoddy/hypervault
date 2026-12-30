@@ -96,9 +96,16 @@ class StorageAdapter:
             data = json.loads(pointer.read_text(encoding="utf-8"))
         except Exception:
             return None
-        if str(data.get("targetDeviceId", "")).lower() != device_id.lower():
+        norm_id = device_id.lower()
+        matched = False
+        targets = data.get("targets")
+        if isinstance(targets, dict) and norm_id in {k.lower() for k in targets.keys()}:
+            matched = True
+        elif str(data.get("targetDeviceId", "")).lower() == norm_id:
+            matched = True
+        if not matched:
             return None
-        mount_dir = self.backups_dir / RESTORE_ROOTS / device_id.lower()
+        mount_dir = self.backups_dir / RESTORE_ROOTS / norm_id
         if mount_dir.is_dir():
             return mount_dir
         return None

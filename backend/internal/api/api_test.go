@@ -195,4 +195,20 @@ func TestPreviewSelfTestMetaAndWebhookEndpoints(t *testing.T) {
 	if setRec.Code != http.StatusOK {
 		t.Fatalf("settings sync failed: %d %s", setRec.Code, setRec.Body.String())
 	}
+
+	// Enabling web password issues session cookie for current client while blocking unauthenticated requests
+	pwReq := httptest.NewRequest("POST", "/api/v1/settings/password", strings.NewReader(`{"username":"admin","password":"hvsecret99","authRequired":true}`))
+	pwReq.RemoteAddr = "127.0.0.1:50000"
+	pwRec := httptest.NewRecorder()
+	handler.ServeHTTP(pwRec, pwReq)
+	if pwRec.Code != http.StatusOK || len(pwRec.Result().Cookies()) == 0 {
+		t.Fatalf("expected 200 and session cookie on setPassword, got %d cookies=%d", pwRec.Code, len(pwRec.Result().Cookies()))
+	}
+	unauthReq := httptest.NewRequest("GET", "/api/v1/overview", nil)
+	unauthReq.RemoteAddr = "127.0.0.1:50000"
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without cookie, got %d", unauthRec.Code)
+	}
 }

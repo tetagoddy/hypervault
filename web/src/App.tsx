@@ -341,8 +341,14 @@ export function App() {
           {page === 'accounts' && (
             <AccountsPage
               accounts={accounts}
+              accountStorage={overview?.accountStorage || []}
               autoQRId={autoQRId}
               onClearAutoQR={() => setAutoQRId(null)}
+              onViewBackups={(aid) => {
+                setBackupAcctFilter(aid);
+                setPage('backups');
+                setMobileMenuOpen(false);
+              }}
               onRefresh={refreshCore}
               notify={notify}
             />

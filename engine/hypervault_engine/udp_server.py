@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import select
 import socket
 import threading
 import time
@@ -319,6 +320,20 @@ class HyperVaultUdpServer:
                     ),
                 ),
             )
+            if self._sock is not None:
+                for dg in peer.kcp.update(int(time.monotonic() * 1000)):
+                    try:
+                        self._sock.sendto(dg, peer.addr)
+                    except OSError:
+                        pass
+            for ls in peer.logical.values():
+                if ls.dfs_endpoint:
+                    ls.dfs_endpoint.stop()
+                if ls.rpc_service:
+                    ls.rpc_service.close()
+            peer.logical.clear()
+            self._peers.pop(peer.addr, None)
+            self._emit("peer_disconnected", {"ip": peer.addr[0]})
 
     def _get_or_create_logical(self, peer: PeerState, lf: LogiConnFrame) -> LogicalSession:
         for ls in peer.logical.values():
@@ -396,16 +411,16 @@ class HyperVaultUdpServer:
                 self._emit("account_mismatch_rejected", {"ip": peer.addr[0]})
                 self._send_logical(peer, ls, LogiConnInnerFrame(frame_type=LOGI_DISCONNECT, disconnect_status=1))
                 return
-            # Request fresh AccountPair if no valid cached ticket
-            if si.cached_inner_wire and self._key_cache.verify_cached(peer.metadata.device_id_short, si.cached_inner_wire):
-                self._emit("cached_key_verified", {"service": ls.service_name})
-            else:
-                fresh = SyncInfo(
-                    trust_level=si.trust_level,
-                    service_name=ls.service_name,
-                    uid_feature_wire=build_uid_feature(self.user_id),
-                )
-                self._send_logical(peer, ls, LogiConnInnerFrame(frame_type=LOGI_SYNC_INFO, sync_info_wire=fresh.encode()))
+            # Always negotiate a fresh 4-step AccountPair handshake on reconnect so
+            # cached tickets never stall the phone without a reply frame.
+            if si.cached_inner_wire:
+                self._emit("cached_key_fallback_fresh", {"service": ls.service_name})
+            fresh = SyncInfo(
+                trust_level=si.trust_level,
+                service_name=ls.service_name,
+                uid_feature_wire=build_uid_feature(self.user_id),
+            )
+            self._send_logical(peer, ls, LogiConnInnerFrame(frame_type=LOGI_SYNC_INFO, sync_info_wire=fresh.encode()))
             return
 
         if inner.frame_type == LOGI_AUTH_HANDSHAKE and inner.auth_handshake is not None:
@@ -569,7 +584,9 @@ class HyperVaultUdpServer:
     def _run(self) -> None:
         assert self._sock is not None
         started_ms = int(time.monotonic() * 1000)
+        last_prune = time.time()
         while not self._stop.is_set():
+            now_wall = time.time()
             now_ms = int(time.monotonic() * 1000) - started_ms
             while True:
                 try:
@@ -580,11 +597,34 @@ class HyperVaultUdpServer:
                     return
                 self._process_datagram(addr, data)
 
+            expired_ips: List[str] = []
             with self._lock:
+                if now_wall - last_prune >= 5.0:
+                    last_prune = now_wall
+                    stale = [a for a, p in self._peers.items() if now_wall - p.last_seen > 90.0]
+                    for a in stale:
+                        p = self._peers.pop(a)
+                        for ls in p.logical.values():
+                            if ls.dfs_endpoint:
+                                ls.dfs_endpoint.stop()
+                            if ls.rpc_service:
+                                ls.rpc_service.close()
+                        p.logical.clear()
+                        expired_ips.append(a[0])
+
                 for peer in list(self._peers.values()):
                     for dg in peer.kcp.update(now_ms):
                         try:
                             self._sock.sendto(dg, peer.addr)
                         except OSError:
                             pass
-            time.sleep(0.005)
+                has_peers = bool(self._peers)
+
+            for ip in expired_ips:
+                self._emit("peer_expired", {"ip": ip})
+
+            timeout = 0.005 if has_peers else 0.05
+            try:
+                select.select([self._sock], [], [], timeout)
+            except (OSError, ValueError):
+                return

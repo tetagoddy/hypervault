@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import select
 import socket
 import struct
 import threading
@@ -496,4 +497,7 @@ class DfsDataEndpoint:
                         self._socket.sendto(dg, self._peer_addr)
                     except OSError:
                         pass
-            time.sleep(0.005)
+            try:
+                select.select([self._socket], [], [], 0.005)
+            except (OSError, ValueError):
+                return

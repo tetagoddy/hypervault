@@ -98,3 +98,20 @@ def test_file_md5_settle_retry_succeeds_after_transient_mutation(tmp_path):
         digest = adapter.file_md5("54efc73974a2", "/XiaomiStorage/backups/chunk.bak.000")
     assert digest == hashlib.md5(data).hexdigest()
     assert calls["count"] == 4  # 2 calls on failed attempt + 2 calls on retry
+
+
+def test_active_restore_mount_supports_multi_target_map(tmp_path):
+    acct_root = tmp_path / "acct"
+    adapter = StorageAdapter(
+        account_root=acct_root, smb_user="hv", smb_password="pw", smb_port=1446
+    )
+    d1 = acct_root / "backups/.restore/aabbccddeeff"
+    d2 = acct_root / "backups/.restore/112233445566"
+    d1.mkdir(parents=True)
+    d2.mkdir(parents=True)
+    (acct_root / "backups/.restore/active.json").write_text(
+        json.dumps({"targetDeviceId": "112233445566", "targets": {"aabbccddeeff": {"taskId": "t1"}, "112233445566": {"taskId": "t2"}}}),
+        encoding="utf-8",
+    )
+    assert adapter.path_info("aabbccddeeff")[0].absolute_path == "/XiaomiStorage/backups/.restore/aabbccddeeff"
+    assert adapter.path_info("112233445566")[0].absolute_path == "/XiaomiStorage/backups/.restore/112233445566"
