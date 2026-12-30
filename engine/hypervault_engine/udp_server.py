@@ -108,6 +108,7 @@ class PeerState:
     last_seen: float = field(default_factory=time.time)
     authenticated: bool = False
     kcp_conv_adopted: bool = False
+    trace_count: int = 0
 
 
 class HyperVaultUdpServer:
@@ -364,6 +365,15 @@ class HyperVaultUdpServer:
             peer.logical.clear()
             self._peers.pop(peer.addr, None)
             self._emit("peer_disconnected", {"ip": peer.addr[0]})
+        else:
+            self._emit(
+                "phys_unhandled",
+                {
+                    "ip": peer.addr[0],
+                    "frameType": pf.frame_type,
+                    "hasSyncReq": pf.sync_request is not None,
+                },
+            )
 
     def _get_or_create_logical(self, peer: PeerState, lf: LogiConnFrame) -> LogicalSession:
         for ls in peer.logical.values():
@@ -625,6 +635,36 @@ class HyperVaultUdpServer:
                 ack_before = len(peer.kcp._acklist)
                 msgs = peer.kcp.input(data)
                 ack_after = len(peer.kcp._acklist)
+                do_trace = not peer.authenticated and peer.peer_conn_id == 0 and peer.trace_count < 3
+                if do_trace:
+                    peer.trace_count += 1
+                    trace_ev: dict = {
+                        "ip": addr[0],
+                        "port": addr[1],
+                        "dgramLen": len(data),
+                        "ackAdded": ack_after - ack_before,
+                        "msgCount": len(msgs),
+                        "rcvNxt": peer.kcp.rcv_nxt,
+                        "rcvBufLen": len(peer.kcp._rcv_buf),
+                        "rcvQ": len(peer.kcp._rcv_queue),
+                    }
+                    if len(data) >= KCP_HEADER.size:
+                        t_conv, t_cmd, t_frg, t_wnd, t_ts, t_sn, t_una, t_len = KCP_HEADER.unpack_from(data, 0)
+                        trace_ev.update(
+                            {
+                                "conv": f"0x{t_conv:08x}",
+                                "cmd": t_cmd,
+                                "frg": t_frg,
+                                "sn": t_sn,
+                                "kcpLen": t_len,
+                            }
+                        )
+                    else:
+                        trace_ev["headHex"] = data[:48].hex()
+                    if msgs:
+                        trace_ev["msg0Len"] = len(msgs[0])
+                        trace_ev["msg0Head"] = msgs[0][:80].hex()
+                    self._emit("kcp_rx_trace", trace_ev)
                 if not msgs and ack_after == ack_before and not peer.authenticated:
                     prev_drop = self._last_drop_log.get(addr[0], 0.0)
                     if now_ts - prev_drop >= 10.0:
@@ -644,6 +684,15 @@ class HyperVaultUdpServer:
                     except Exception as exc:
                         self._emit("mesh_error", {"error": str(exc)})
                         continue
+                    if not frames and len(peer.decoder._buf) > 0 and peer.trace_count <= 3:
+                        self._emit(
+                            "mesh_buffered",
+                            {
+                                "ip": addr[0],
+                                "bufLen": len(peer.decoder._buf),
+                                "bufHead": bytes(peer.decoder._buf[:16]).hex(),
+                            },
+                        )
                     for mf in frames:
                         if mf.data_type == DATA_TYPE_CONTROL:
                             try:
@@ -651,12 +700,31 @@ class HyperVaultUdpServer:
                             except Exception as exc:
                                 self._emit("netbus_decode_error", {"error": str(exc)})
                                 continue
+                            if mc.physical is None and not mc.logical:
+                                self._emit(
+                                    "netbus_empty_frame",
+                                    {
+                                        "ip": addr[0],
+                                        "payloadLen": len(mf.payload),
+                                        "payloadHead": mf.payload[:64].hex(),
+                                    },
+                                )
                             if mc.physical is not None:
                                 self._handle_physical(peer, mc.physical)
                             for lf in mc.logical:
                                 self._handle_logical(peer, lf)
                         elif mf.data_type in (DATA_TYPE_ENCRYPTED_PAYLOAD, DATA_TYPE_FLAGGED_PAYLOAD):
                             self._handle_user_payload(peer, mf.data_type, mf.payload)
+                        else:
+                            self._emit(
+                                "mesh_unhandled_type",
+                                {
+                                    "ip": addr[0],
+                                    "dataType": mf.data_type,
+                                    "payloadLen": len(mf.payload),
+                                    "payloadHead": mf.payload[:64].hex(),
+                                },
+                            )
             finally:
                 self._defer_depth -= 1
         self._flush_deferred_events()
@@ -681,6 +749,7 @@ class HyperVaultUdpServer:
                 self._pending_rpc_out.clear()
 
             expired_ips: List[str] = []
+            send_errors: List[dict] = []
             with self._lock:
                 for p_addr, lid, rep_pkt in rpc_replies:
                     peer = self._peers.get(p_addr)
@@ -711,12 +780,14 @@ class HyperVaultUdpServer:
                     for dg in peer.kcp.update(now_ms):
                         try:
                             self._sock.sendto(dg, peer.addr)
-                        except OSError:
-                            pass
+                        except OSError as exc:
+                            send_errors.append({"ip": peer.addr[0], "port": peer.addr[1], "error": str(exc)})
                 has_peers = bool(self._peers)
 
             for ip in expired_ips:
                 self._emit("peer_expired", {"ip": ip})
+            for err in send_errors:
+                self._emit("udp_send_error", err)
 
             timeout = 0.005 if has_peers else 0.05
             try:
