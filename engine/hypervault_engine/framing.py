@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import secrets
 import struct
@@ -687,12 +688,17 @@ def build_trusted_device_info(
         ("DistributedFileServer", "com.milink.service", 1),
     ),
 ) -> bytes:
-    acct_hash = hashlib.sha256(account_uid.encode("utf-8")).digest()
+    acct_prefix_ascii = (
+        hashlib.sha256(account_uid.encode("utf-8")).digest()[:2].hex().upper().encode("ascii")
+    )
+    did_short_ascii = device_digest[:4].hex().upper().encode("ascii")
+    did_encoded_ascii = base64.urlsafe_b64encode(device_digest).decode("ascii").rstrip("=").encode("ascii")
+    origin_acct_ascii = account_uid.encode("utf-8")
     parts = [
         pb.encode_string(1, device_name),
         pb.encode_uint(2, NAS_DEVICE_TYPE),
-        pb.encode_bytes(3, device_digest),
-        pb.encode_bytes(4, acct_hash),
+        pb.encode_bytes(3, did_encoded_ascii),
+        pb.encode_bytes(4, acct_prefix_ascii),
         pb.encode_uint(8, state_version),
     ]
     for sname, app, status in services:
@@ -704,14 +710,14 @@ def build_trusted_device_info(
             pb.encode_uint(18, mtu),
             pb.encode_string(20, device_name),
             pb.encode_uint(21, medium_types),
-            pb.encode_bytes(23, device_digest[:4]),
+            pb.encode_bytes(23, did_short_ascii),
             pb.encode_string(24, model_name),
             pb.encode_uint(25, kcp_port),
             pb.encode_uint(29, 1),  # lyra_switch
             pb.encode_string(32, uni_did),
             pb.encode_string(34, os_version),
             pb.encode_string(35, host_ip),
-            pb.encode_bytes(39, acct_hash),
+            pb.encode_bytes(39, origin_acct_ascii),
             pb.encode_uint(40, 1),  # trusted_types
         )
     )

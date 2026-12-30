@@ -268,12 +268,12 @@ Decoders **must** skip unknown protobuf field numbers and preserve bounded depth
 Carried as user payload on an authenticated logical connection for service `"00150323"` (payload module `0`). `NetworkingEnvelope`: `1: kind(uint64)`, `5: sync(NetworkingSyncBody)`, `6: reply(NetworkingReplyBody)`.
 
 `TrustedDeviceInfo` advertises:
-- `1: device_name(string)`, `2: device_type(20)`, `3: device_id(device_digest)`, `4: account_id(SHA256(uid))`, `8: state_version`
+- `1: device_name(string)`, `2: device_type(20)`, `3: did_encoded(base64url_nopad(device_digest), ASCII)`, `4: account_id(SHA256(uid)[:2] 4-byte uppercase ASCII hex)`, `8: state_version`
 - `14: business_services`:
   - `DeviceService(name="DistributedFile", app="com.milink.service", status=1)`
   - `DeviceService(name="DistributedFileServer", app="com.milink.service", status=1)`
 - `15: trusted_group_info`: `Outer(1=1, 3=Inner(1=3, 4=DeviceCredential(1=rand32, 2=cert3_der, 3=ecdsa_sha256_der(rand32))))`
-- `18: mtu(1400)`, `20: market_name`, `21: medium_types(8192)`, `23: device_id_short`, `24: model_name("HyperVault")`, `25: kcp_port`, `29: lyra_switch(1)`, `32: uni_did`, `34: os_version("1.0")`, `35: ip`, `39: origin_account_id`, `40: trusted_types(1)`.
+- `18: mtu(1400)`, `20: market_name`, `21: medium_types(8192)`, `23: device_id_short(8-byte uppercase ASCII hex)`, `24: model_name("HyperVault")`, `25: kcp_port`, `29: lyra_switch(1)`, `32: uni_did`, `34: os_version("1.0")`, `35: ip`, `39: origin_account_id(ASCII account uid)`, `40: trusted_types(1)`.
 
 One-way `cmd=3` change notifications update cached peer `model_name`, `market_name`, `os_version`, and `device_id`.
 

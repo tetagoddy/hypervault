@@ -125,17 +125,26 @@ def test_logical_payload_roundtrip():
 
 
 def test_networking_sync_trusted_device_info():
+    import base64
+    import hashlib
+
     priv = ec.generate_private_key(ec.SECP256R1())
     proof = build_account_group_proof(priv, b"fake-cert3-der")
+    digest = b"\x11" * 32
     info = build_trusted_device_info(
         device_name="HyperVault NAS",
-        device_digest=b"\x11" * 32,
+        device_digest=digest,
         account_uid="100001234",
         kcp_port=49521,
         host_ip="192.168.8.234",
         uni_did="uuid-1234",
         trusted_group_info=proof,
     )
+    raw_fields = pb.decode_map(info)
+    assert pb.first_bytes(raw_fields, 3) == base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=").encode("ascii")
+    assert pb.first_bytes(raw_fields, 4) == hashlib.sha256(b"100001234").digest()[:2].hex().upper().encode("ascii")
+    assert pb.first_bytes(raw_fields, 23) == b"11111111"
+    assert pb.first_bytes(raw_fields, 39) == b"100001234"
     reply = build_networking_reply(info)
     kind, meta = parse_networking_envelope(reply)
     assert kind == 2
@@ -143,6 +152,7 @@ def test_networking_sync_trusted_device_info():
     assert meta.device_name == "HyperVault NAS"
     assert meta.model_name == "HyperVault"
     assert meta.device_type == 20
+    assert meta.device_id_short == "11111111"
 
 
 def test_networking_payload_module_prefix_unwrap_and_wrap():
