@@ -59,6 +59,8 @@ from .framing import (
     PHYS_KEEPALIVE_RESP,
     PHYS_SYNC_REQ,
     PHYS_SYNC_RESP,
+    PHYS_UPDATE_DEVICE,
+    PHYS_UPDATE_NET,
     AuthHandshakeFrame,
     DeviceInfo,
     KeepAlive,
@@ -78,6 +80,8 @@ from .framing import (
     pack_logical_payload,
     parse_networking_envelope,
     unpack_logical_payload,
+    unwrap_networking_payload,
+    wrap_networking_payload,
 )
 from .kcp import CMD_ACK, CMD_PUSH, CMD_WASK, CMD_WINS, KCP_CONV, KCP_HEADER, KcpSession
 from .protobuf_wire import describe_protobuf_shape
@@ -377,6 +381,8 @@ class HyperVaultUdpServer:
             peer.logical.clear()
             self._peers.pop(peer.addr, None)
             self._emit("peer_disconnected", {"ip": peer.addr[0]})
+        elif pf.frame_type in (PHYS_UPDATE_DEVICE, PHYS_UPDATE_NET):
+            return
         else:
             self._emit(
                 "phys_unhandled",
@@ -652,7 +658,8 @@ class HyperVaultUdpServer:
 
         if ls.service_name == NETWORKING_SERVICE_NAME:
             try:
-                _kind, meta = parse_networking_envelope(body)
+                prefix, pb_body = unwrap_networking_payload(body)
+                _kind, meta = parse_networking_envelope(pb_body)
                 if meta is not None:
                     if meta.device_name:
                         peer.metadata.device_name = meta.device_name
@@ -664,19 +671,41 @@ class HyperVaultUdpServer:
                         peer.metadata.os_version = meta.os_version
                     if meta.device_id_short:
                         peer.metadata.device_id_short = meta.device_id_short
-                reply = build_networking_reply(self._own_trusted_info())
-                self._send_user_payload(peer, ls, reply)
+                self._emit(
+                    "networking_sync_header",
+                    {
+                        "ip": peer.addr[0],
+                        "bodyLen": len(body),
+                        "prefixLen": len(prefix),
+                        "prefixHex": prefix[:24].hex(),
+                        "kind": _kind,
+                        "hasMeta": meta is not None,
+                        "envShape": describe_protobuf_shape(pb_body, max_depth=3),
+                    },
+                )
+                reply_pb = build_networking_reply(self._own_trusted_info())
+                reply_wire = wrap_networking_payload(prefix, reply_pb, orig_body_len=len(body))
+                self._send_user_payload(peer, ls, reply_wire)
                 reply_ev = {
                     "ip": peer.addr[0],
                     "marketName": peer.metadata.market_name,
                     "model": peer.metadata.model_name,
                     "deviceId": peer.metadata.device_id_short,
+                    "replyLen": len(reply_wire),
                 }
                 if meta is None:
-                    reply_ev["shape"] = describe_protobuf_shape(body, max_depth=2)
+                    reply_ev["shape"] = describe_protobuf_shape(pb_body, max_depth=2)
                 self._emit("networking_sync_replied", reply_ev)
             except Exception as exc:
-                self._emit("networking_sync_error", {"error": str(exc)})
+                self._emit(
+                    "networking_sync_error",
+                    {
+                        "ip": peer.addr[0],
+                        "error": str(exc),
+                        "bodyLen": len(body),
+                        "headHex": body[:24].hex(),
+                    },
+                )
             return
 
         if ls.service_name in (DFS_LOGICAL_SERVICE, FILE_LOGICAL_SERVICE):

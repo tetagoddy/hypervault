@@ -645,7 +645,7 @@ def test_udp_server_ascii_device_id_and_0x21_user_payload_mirror(tmp_path) -> No
                 uni_did="uni-phone",
             )
         )
-        wire = pack_logical_payload(DATA_TYPE_ENCRYPTED_PAYLOAD, nas_lid, net_env, encrypt_fn=cipher.encrypt)
+        wire = pack_logical_payload(DATA_TYPE_ENCRYPTED_PAYLOAD, nas_lid, b"\x00" + net_env, encrypt_fn=cipher.encrypt)
         replies = _exchange(sock, kcp, dec, addr, encode_mesh(DATA_TYPE_ENCRYPTED_PAYLOAD, wire))
         assert replies[0].raw_control == 0x21 and replies[0].data_type == DATA_TYPE_ENCRYPTED_PAYLOAD
         _dest, plain, enc = unpack_logical_payload(
@@ -655,7 +655,10 @@ def test_udp_server_ascii_device_id_and_0x21_user_payload_mirror(tmp_path) -> No
             decrypt_fn=cipher.decrypt,
         )
         assert enc is True
-        kind, meta = parse_networking_envelope(plain)
+        from hypervault_engine.framing import unwrap_networking_payload
+        prefix, pb_reply = unwrap_networking_payload(plain)
+        assert prefix == b"\x00"
+        kind, meta = parse_networking_envelope(pb_reply)
         assert kind == 2 and meta is not None and meta.device_name == "HV-Ascii"
     finally:
         sock.close()

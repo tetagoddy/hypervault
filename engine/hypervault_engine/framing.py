@@ -785,3 +785,73 @@ def build_networking_reply(own_device_info: bytes, *, version: int = 1, status: 
 def build_networking_sync(own_device_info: bytes, *, version: int = 1) -> bytes:
     sync_body = pb.encode_uint(1, version) + pb.encode_bytes(2, own_device_info)
     return pb.encode_uint(1, 1) + pb.encode_message(5, sync_body)
+
+
+def unwrap_networking_payload(body: bytes) -> Tuple[bytes, bytes]:
+    """Locate and strip an optional module header prefix (e.g. 0x00...) before NetworkingEnvelope."""
+    if not body:
+        raise FramingError("empty networking payload")
+    limit = min(33, len(body))
+    for offset in range(0, limit):
+        try:
+            m = pb.decode_map(body[offset:])
+        except pb.ProtobufError:
+            continue
+        if not m:
+            continue
+        has_kind = 1 in m and m[1][-1].wire_type == pb.WIRE_VARINT and isinstance(m[1][-1].value, int) and m[1][-1].value <= 16
+        has_sync = 5 in m and m[5][-1].wire_type == pb.WIRE_BYTES
+        has_reply = 6 in m and m[6][-1].wire_type == pb.WIRE_BYTES
+        if has_kind or has_sync or has_reply:
+            return body[:offset], body[offset:]
+    raise FramingError("unable to locate NetworkingEnvelope in payload")
+
+
+def wrap_networking_payload(prefix: bytes, pb_reply: bytes, *, orig_body_len: int = 0) -> bytes:
+    """Re-attach a captured networking module prefix and patch any matching length field."""
+    if not prefix:
+        return pb_reply
+    if len(prefix) == 1:
+        return prefix + pb_reply
+    out = bytearray(prefix)
+    if orig_body_len > 0:
+        orig_pb_len = orig_body_len - len(prefix)
+        new_total = len(prefix) + len(pb_reply)
+        new_pb_len = len(pb_reply)
+        patched = False
+        for i in range(0, len(out) - 3):
+            be = struct.unpack_from(">I", out, i)[0]
+            if be == orig_body_len:
+                struct.pack_into(">I", out, i, new_total)
+                patched = True
+                break
+            if be == orig_pb_len:
+                struct.pack_into(">I", out, i, new_pb_len)
+                patched = True
+                break
+            le = struct.unpack_from("<I", out, i)[0]
+            if le == orig_body_len:
+                struct.pack_into("<I", out, i, new_total)
+                patched = True
+                break
+            if le == orig_pb_len:
+                struct.pack_into("<I", out, i, new_pb_len)
+                patched = True
+                break
+        if not patched:
+            for i in range(0, len(out) - 1):
+                be = struct.unpack_from(">H", out, i)[0]
+                if be == orig_body_len:
+                    struct.pack_into(">H", out, i, new_total)
+                    break
+                if be == orig_pb_len:
+                    struct.pack_into(">H", out, i, new_pb_len)
+                    break
+                le = struct.unpack_from("<H", out, i)[0]
+                if le == orig_body_len:
+                    struct.pack_into("<H", out, i, new_total)
+                    break
+                if le == orig_pb_len:
+                    struct.pack_into("<H", out, i, new_pb_len)
+                    break
+    return bytes(out) + pb_reply

@@ -143,3 +143,43 @@ def test_networking_sync_trusted_device_info():
     assert meta.device_name == "HyperVault NAS"
     assert meta.model_name == "HyperVault"
     assert meta.device_type == 20
+
+
+def test_networking_payload_module_prefix_unwrap_and_wrap():
+    import struct
+    from hypervault_engine.framing import (
+        build_networking_sync,
+        unwrap_networking_payload,
+        wrap_networking_payload,
+    )
+
+    info = build_trusted_device_info(
+        device_name="HyperVault NAS",
+        device_digest=b"\x11" * 32,
+        account_uid="100001234",
+        kcp_port=49521,
+        host_ip="192.168.8.234",
+        uni_did="uuid-1234",
+    )
+    sync_pb = build_networking_sync(info)
+    reply_pb = build_networking_reply(info)
+
+    # 1. Raw protobuf (0-byte prefix)
+    p0, b0 = unwrap_networking_payload(sync_pb)
+    assert p0 == b"" and b0 == sync_pb
+    assert wrap_networking_payload(p0, reply_pb, orig_body_len=len(sync_pb)) == reply_pb
+
+    # 2. 1-byte module prefix 0x00
+    body1 = b"\x00" + sync_pb
+    p1, b1 = unwrap_networking_payload(body1)
+    assert p1 == b"\x00" and b1 == sync_pb
+    assert wrap_networking_payload(p1, reply_pb, orig_body_len=len(body1)) == b"\x00" + reply_pb
+
+    # 3. 4-byte prefix with BE16 total length
+    body4 = b"\x00\x00" + struct.pack(">H", 4 + len(sync_pb)) + sync_pb
+    p4, b4 = unwrap_networking_payload(body4)
+    assert len(p4) == 4 and b4 == sync_pb
+    wrapped4 = wrap_networking_payload(p4, reply_pb, orig_body_len=len(body4))
+    assert wrapped4[:2] == b"\x00\x00"
+    assert struct.unpack_from(">H", wrapped4, 2)[0] == 4 + len(reply_pb)
+    assert wrapped4[4:] == reply_pb

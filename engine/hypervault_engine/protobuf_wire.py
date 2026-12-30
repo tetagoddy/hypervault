@@ -232,7 +232,7 @@ def all_bytes(mapped: Dict[int, List[Field]], number: int) -> List[bytes]:
     return out
 
 
-def describe_protobuf_shape(data: bytes, *, max_depth: int = 3, max_items: int = 12) -> str:
+def describe_protobuf_shape(data: bytes, *, max_depth: int = 3, max_items: int = 24) -> str:
     """Return a zero-secret structural summary (field numbers, small ints, byte lengths only)."""
     try:
         fields = decode_fields(data)
@@ -249,12 +249,12 @@ def describe_protobuf_shape(data: bytes, *, max_depth: int = 3, max_items: int =
         elif f.wire_type == WIRE_BYTES and isinstance(f.value, bytes):
             val = f.value
             nested: Optional[str] = None
-            if max_depth > 0 and 2 <= len(val) <= 2048 and len(val) not in (32, 65):
+            if max_depth > 0 and 2 <= len(val) <= 16384 and len(val) not in (32, 65):
                 try:
                     sub = decode_fields(val)
                 except ProtobufError:
                     sub = []
-                if 1 <= len(sub) <= 24 and all(1 <= sf.number <= 40 for sf in sub):
+                if 1 <= len(sub) <= 48 and all(1 <= sf.number <= 64 for sf in sub):
                     nested = describe_protobuf_shape(val, max_depth=max_depth - 1, max_items=max_items)
             if nested is not None:
                 parts.append(f"f{f.number}({len(val)})={{{nested}}}")
