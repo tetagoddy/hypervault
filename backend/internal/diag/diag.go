@@ -57,19 +57,14 @@ func (h *Hub) Log(level, source, accountID, message string, data map[string]any)
 	} else {
 		h.entries = append(h.entries, entry)
 	}
-	subs := make([]chan Entry, 0, len(h.subs))
 	for ch := range h.subs {
-		subs = append(subs, ch)
-	}
-	h.mu.Unlock()
-
-	for _, ch := range subs {
 		select {
 		case ch <- entry:
 		default:
 			// Drop on slow SSE client to avoid blocking producers.
 		}
 	}
+	h.mu.Unlock()
 	return entry
 }
 

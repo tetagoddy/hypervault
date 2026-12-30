@@ -35,4 +35,7 @@ func TestTrashMoveRestoreDelete(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(restored, "a.bak")); err != nil {
 		t.Fatalf("expected restored file: %v", err)
 	}
+	if _, err := Restore(acctDir, "../escape"); err == nil {
+		t.Fatal("expected traversal trashID rejected")
+	}
 }

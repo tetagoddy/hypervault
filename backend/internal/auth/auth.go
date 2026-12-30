@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -181,6 +180,13 @@ func (s *Service) AllowLoginAttempt(remoteIP string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
+	if len(s.loginAttempts) > 256 {
+		for k, win := range s.loginAttempts {
+			if now.After(win.resetAt) {
+				delete(s.loginAttempts, k)
+			}
+		}
+	}
 	w, ok := s.loginAttempts[remoteIP]
 	if !ok || now.After(w.resetAt) {
 		s.loginAttempts[remoteIP] = &attemptWindow{count: 1, resetAt: now.Add(5 * time.Minute)}
@@ -228,9 +234,6 @@ func IPAllowed(ipStr string, cidrs []string) bool {
 			continue
 		}
 		if exact := net.ParseIP(entry); exact != nil && exact.Equal(ip) {
-			return true
-		}
-		if n, err := strconv.Atoi(entry); err == nil && n == 0 {
 			return true
 		}
 	}

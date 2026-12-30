@@ -2,6 +2,7 @@ package diag
 
 import (
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -33,4 +34,29 @@ func TestHubRingAndSSE(t *testing.T) {
 	if err != nil || !strings.Contains(string(jsonl), `"fourth"`) {
 		t.Fatalf("unexpected JSONL export: %v %q", err, string(jsonl))
 	}
+}
+
+func TestHubConcurrentLogAndUnsubscribeNoPanic(t *testing.T) {
+	h := NewHub(128)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 500; j++ {
+				h.Info("stress", "a1", "msg", map[string]any{"w": id, "n": j})
+			}
+		}(i)
+	}
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 250; j++ {
+				_, unsub := h.Subscribe()
+				unsub()
+			}
+		}()
+	}
+	wg.Wait()
 }

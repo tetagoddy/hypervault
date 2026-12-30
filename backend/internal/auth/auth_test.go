@@ -39,4 +39,7 @@ func TestSessionTokenAndCIDR(t *testing.T) {
 	if IPAllowed("203.0.113.10", cidrs) {
 		t.Fatal("expected public IP to be denied")
 	}
+	if IPAllowed("8.8.8.8", []string{"0"}) {
+		t.Fatal("expected bare '0' entry to be denied")
+	}
 }

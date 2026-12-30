@@ -334,23 +334,28 @@ func (m *Manager) superviseEngine(rt *runtime, kcpPort int) {
 }
 
 func (m *Manager) launchEngine(rt *runtime, kcpPort int) <-chan error {
-	backupRoot := filepath.Join(m.cfg.BackupDir, rt.rec.StorageDirName)
+	rt.mu.RLock()
+	rec := rt.rec
+	targets := append([]string(nil), rt.rec.DirectedTargets...)
+	rt.mu.RUnlock()
+
+	backupRoot := filepath.Join(m.cfg.BackupDir, rec.StorageDirName)
 	args := []string{
 		"-m", "hypervault_engine.cli",
-		"--account-id", rt.rec.ID,
+		"--account-id", rec.ID,
 		"--data-dir", m.cfg.DataDir,
 		"--backup-root", backupRoot,
 		"--kcp-port", strconv.Itoa(kcpPort),
 		"--host-ip", m.cfg.HostIP,
-		"--display-name", rt.rec.DisplayName,
+		"--display-name", rec.DisplayName,
 		"--smb-user", rt.smb.User,
 		"--smb-password", rt.smb.Password,
 		"--smb-port", strconv.Itoa(rt.smb.PublicPort),
 	}
-	if rt.rec.Paused {
+	if rec.Paused {
 		args = append(args, "--paused")
 	}
-	for _, t := range rt.rec.DirectedTargets {
+	for _, t := range targets {
 		args = append(args, "--directed-target", t)
 	}
 

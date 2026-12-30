@@ -141,6 +141,7 @@ class HyperVaultUdpServer:
         self._next_logical_id = 1
         self._next_channel_id = 100
         self._lock = threading.Lock()
+        self._started_ms = int(time.monotonic() * 1000)
 
     def _emit(self, event: str, data: dict) -> None:
         if self._on_event:
@@ -321,7 +322,7 @@ class HyperVaultUdpServer:
                 ),
             )
             if self._sock is not None:
-                for dg in peer.kcp.update(int(time.monotonic() * 1000)):
+                for dg in peer.kcp.flush():
                     try:
                         self._sock.sendto(dg, peer.addr)
                     except OSError:
@@ -583,11 +584,10 @@ class HyperVaultUdpServer:
 
     def _run(self) -> None:
         assert self._sock is not None
-        started_ms = int(time.monotonic() * 1000)
         last_prune = time.time()
         while not self._stop.is_set():
             now_wall = time.time()
-            now_ms = int(time.monotonic() * 1000) - started_ms
+            now_ms = int(time.monotonic() * 1000) - self._started_ms
             while True:
                 try:
                     data, addr = self._sock.recvfrom(65535)

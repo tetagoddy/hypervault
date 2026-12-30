@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -104,7 +105,27 @@ func List(accountID, accountBackupDir string) []Item {
 	return out
 }
 
+func validateTrashID(trashID string) error {
+	if trashID == "" || trashID == "." || trashID == ".." || filepath.Base(trashID) != trashID || strings.ContainsAny(trashID, `/\`) {
+		return errors.New("invalid trash ID")
+	}
+	return nil
+}
+
+func isWithinDir(baseDir, candidate string) bool {
+	absBase, err1 := filepath.Abs(baseDir)
+	absCand, err2 := filepath.Abs(candidate)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absBase, absCand)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
 func Restore(accountBackupDir, trashID string) (string, error) {
+	if err := validateTrashID(trashID); err != nil {
+		return "", err
+	}
 	itemDir := filepath.Join(accountBackupDir, TrashDirName, trashID)
 	raw, err := os.ReadFile(filepath.Join(itemDir, "meta.json"))
 	if err != nil {
@@ -113,6 +134,9 @@ func Restore(accountBackupDir, trashID string) (string, error) {
 	var it Item
 	if err := json.Unmarshal(raw, &it); err != nil {
 		return "", err
+	}
+	if !isWithinDir(accountBackupDir, it.OriginalPath) || !isWithinDir(itemDir, it.TrashPath) {
+		return "", errors.New("trash metadata path escapes account directory")
 	}
 	dest := it.OriginalPath
 	if _, err := os.Stat(dest); err == nil {
@@ -129,8 +153,8 @@ func Restore(accountBackupDir, trashID string) (string, error) {
 }
 
 func DeletePermanent(accountBackupDir, trashID string) error {
-	if trashID == "" || filepath.Base(trashID) != trashID {
-		return errors.New("invalid trash ID")
+	if err := validateTrashID(trashID); err != nil {
+		return err
 	}
 	return os.RemoveAll(filepath.Join(accountBackupDir, TrashDirName, trashID))
 }
