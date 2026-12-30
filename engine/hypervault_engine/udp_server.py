@@ -225,24 +225,35 @@ class HyperVaultUdpServer:
 
     def peer_summaries(self) -> List[dict]:
         with self._lock:
-            out = []
+            chosen: Dict[str, dict] = {}
             for p in self._peers.values():
                 if not p.authenticated and p.peer_conn_id == 0:
                     continue
-                out.append(
-                    {
-                        "ip": p.addr[0],
-                        "port": p.addr[1],
-                        "deviceId": p.metadata.device_id_short or f"{p.peer_conn_id:x}",
-                        "name": p.metadata.device_name or p.metadata.market_name or "HyperOS Phone",
-                        "marketName": p.metadata.market_name,
-                        "model": p.metadata.model_name,
-                        "osVersion": p.metadata.os_version,
-                        "authenticated": p.authenticated,
-                        "lastSeen": int(p.last_seen),
-                    }
-                )
-            return out
+                did_short = (p.metadata.device_id_short or "").lower()
+                key = did_short or f"ip:{p.addr[0]}"
+                item = {
+                    "ip": p.addr[0],
+                    "port": p.addr[1],
+                    "deviceId": did_short or f"{p.peer_conn_id:x}",
+                    "name": p.metadata.device_name or p.metadata.market_name or "HyperOS Phone",
+                    "marketName": p.metadata.market_name,
+                    "model": p.metadata.model_name,
+                    "osVersion": p.metadata.os_version,
+                    "authenticated": p.authenticated,
+                    "lastSeen": int(p.last_seen),
+                }
+                prev = chosen.get(key)
+                if prev is None:
+                    chosen[key] = item
+                    continue
+                item_rank = (1 if item["authenticated"] else 0, item["lastSeen"])
+                prev_rank = (1 if prev["authenticated"] else 0, prev["lastSeen"])
+                winner, loser = (item, prev) if item_rank >= prev_rank else (prev, item)
+                for field_name in ("marketName", "model", "osVersion"):
+                    if not winner[field_name] and loser[field_name]:
+                        winner[field_name] = loser[field_name]
+                chosen[key] = winner
+            return list(chosen.values())
 
     def start(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -322,6 +333,27 @@ class HyperVaultUdpServer:
                         peer.metadata.device_id_short = dev.device_id.decode("ascii").lower()
                     else:
                         peer.metadata.device_id_short = dev.device_id[:4].hex().lower()
+            # Evict stale idle sessions from the same device/IP when it reconnects on a new UDP port.
+            for old_addr, old_peer in list(self._peers.items()):
+                if old_addr == peer.addr or old_addr[0] != peer.addr[0]:
+                    continue
+                same_dev = (
+                    not peer.metadata.device_id_short
+                    or not old_peer.metadata.device_id_short
+                    or old_peer.metadata.device_id_short == peer.metadata.device_id_short
+                )
+                if not same_dev:
+                    continue
+                if not peer.metadata.market_name and old_peer.metadata.market_name:
+                    peer.metadata.market_name = old_peer.metadata.market_name
+                if not peer.metadata.model_name and old_peer.metadata.model_name:
+                    peer.metadata.model_name = old_peer.metadata.model_name
+                if all(ls.dfs_endpoint is None for ls in old_peer.logical.values()):
+                    for ls in old_peer.logical.values():
+                        if ls.rpc_service:
+                            ls.rpc_service.close()
+                    old_peer.logical.clear()
+                    self._peers.pop(old_addr, None)
             resp = SyncResponse(
                 timestamp_ms=int(time.time() * 1000),
                 device=self._own_device_info(),

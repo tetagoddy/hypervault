@@ -695,3 +695,122 @@ def test_udp_server_ascii_device_id_and_0x21_user_payload_mirror(tmp_path) -> No
     finally:
         sock.close()
         server.stop()
+
+
+def test_udp_server_deduplicates_same_device_on_reconnect_port(tmp_path) -> None:
+    """Reconnecting from a new UDP port must evict the idle old session and keep 1 peer summary."""
+    from cryptography import x509
+
+    uid = "100009998"
+    ca_cert, ca_key = _make_shared_ca()
+    ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM)
+    nas_digest = b"\x77" * 32
+    nas_der, nas_key = make_leaf_with_ca(ca_cert, ca_key, uid, nas_digest, 20)
+    ident = DeviceIdentity(
+        root=tmp_path / "id_dedup",
+        device_digest=nas_digest,
+        uni_did="uni-nas-dedup",
+        private_key=nas_key,
+        cert2_pem=ca_pem,
+        cert3_pem=x509.load_der_x509_certificate(nas_der).public_bytes(serialization.Encoding.PEM),
+    )
+    storage = StorageAdapter(account_root=tmp_path / "bk_dedup", smb_user="hv", smb_password="pw", smb_port=1446)
+    server = HyperVaultUdpServer(
+        host_ip="127.0.0.1",
+        kcp_port=0,
+        user_id=uid,
+        identity=ident,
+        display_name="HV-Dedup",
+        storage=storage,
+    )
+    server.start()
+    sock1 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock1.bind(("127.0.0.1", 0))
+    sock2.bind(("127.0.0.1", 0))
+    sock1.setblocking(False)
+    sock2.setblocking(False)
+    try:
+        addr = ("127.0.0.1", server.kcp_port)
+
+        def _sync(s: socket.socket) -> tuple[KcpSession, MeshDecoder]:
+            kcp = KcpSession(conv=KCP_CONV)
+            dec = MeshDecoder()
+            sync_req = MiConnectFrame(
+                version=0,
+                physical=PhysConnFrame(
+                    connection_id=91,
+                    frame_type=PHYS_SYNC_REQ,
+                    sync_request=SyncRequest(
+                        timestamp_ms=int(time.time() * 1000),
+                        device=DeviceInfo(
+                            device_id=b"E76B6C32",
+                            has_account=True,
+                            account_id=b"61D5",
+                            device_type=1,
+                            name="tetaphone",
+                            os_version="OS4.0",
+                        ),
+                        peer_connection_id=91,
+                    ),
+                ),
+            )
+            frames = _exchange(s, kcp, dec, addr, encode_mesh(DATA_TYPE_PHYSICAL, sync_req.encode()))
+            assert frames[0].raw_control == 0x09
+            return kcp, dec
+
+        kcp1, dec1 = _sync(sock1)
+        phone_digest = b"\x88" * 32
+        phone_der, phone_key = make_leaf_with_ca(ca_cert, ca_key, uid, phone_digest, 1)
+        ap_client = AccountPairClient(
+            user_id=uid, cert3_der=phone_der, private_key=phone_key, intermediates=[ca_cert]
+        )
+        sync_info = SyncInfo(service_name=NETWORKING_SERVICE_NAME, uid_feature_wire=build_uid_feature(uid))
+        lf_sync = LogiConnFrame(
+            local_id=1,
+            remote_id=0,
+            logical_connection_id=1,
+            encrypted=False,
+            inner_wire=LogiConnInnerFrame(frame_type=LOGI_SYNC_INFO, sync_info_wire=sync_info.encode()).encode(),
+        )
+        r = _exchange(sock1, kcp1, dec1, addr, encode_mesh(DATA_TYPE_LOGICAL, MiConnectFrame(logical=[lf_sync]).encode()))
+        nas_lid = MiConnectFrame.decode(r[0].payload).logical[0].local_id
+        m1 = ap_client.start()
+        lf1 = LogiConnFrame(
+            local_id=1,
+            remote_id=nas_lid,
+            logical_connection_id=1,
+            encrypted=False,
+            inner_wire=LogiConnInnerFrame(
+                frame_type=LOGI_AUTH_HANDSHAKE, auth_handshake=AuthHandshakeFrame(key_index=0, data=m1)
+            ).encode(),
+        )
+        r2 = _exchange(sock1, kcp1, dec1, addr, encode_mesh(DATA_TYPE_LOGICAL, MiConnectFrame(logical=[lf1]).encode()))
+        m3 = ap_client.handle_server_notify(
+            LogiConnInnerFrame.decode(MiConnectFrame.decode(r2[0].payload).logical[0].inner_wire).auth_handshake.data
+        )
+        lf3 = LogiConnFrame(
+            local_id=1,
+            remote_id=nas_lid,
+            logical_connection_id=1,
+            encrypted=False,
+            inner_wire=LogiConnInnerFrame(
+                frame_type=LOGI_AUTH_HANDSHAKE, auth_handshake=AuthHandshakeFrame(key_index=0, data=m3)
+            ).encode(),
+        )
+        r4 = _exchange(sock1, kcp1, dec1, addr, encode_mesh(DATA_TYPE_LOGICAL, MiConnectFrame(logical=[lf3]).encode()))
+        ap_client.handle_server_finished(
+            LogiConnInnerFrame.decode(MiConnectFrame.decode(r4[0].payload).logical[0].inner_wire).auth_handshake.data
+        )
+        assert len(server.peer_summaries()) == 1 and server.peer_summaries()[0]["authenticated"] is True
+
+        # Reconnect same device from sock2 without disconnecting sock1
+        _sync(sock2)
+        summaries = server.peer_summaries()
+        assert len(summaries) == 1
+        assert summaries[0]["port"] == sock2.getsockname()[1]
+        assert summaries[0]["deviceId"] == "e76b6c32"
+    finally:
+        sock1.close()
+        sock2.close()
+        server.stop()
