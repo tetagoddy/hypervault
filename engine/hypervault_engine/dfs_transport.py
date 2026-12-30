@@ -472,21 +472,53 @@ class DfsDataEndpoint:
                     self._peer_addr = addr
                 msgs = self._kcp.input(data)
                 for msg in msgs:
+                    prev_state = self._data_sock.state
                     try:
                         ctrl_out, npackets = self._data_sock.feed(msg)
                     except DfsTransportError as exc:
                         if self._on_event:
-                            self._on_event("dfs_data_error", {"error": str(exc)})
+                            self._on_event(
+                                "dfs_data_error",
+                                {
+                                    "port": self.port,
+                                    "state": prev_state,
+                                    "msgLen": len(msg),
+                                    "msgHead": msg[:24].hex(),
+                                    "error": str(exc),
+                                },
+                            )
                         return
+                    if prev_state == "WAIT_CLIENT_INFO" and self._on_event:
+                        self._on_event(
+                            "dfs_data_neg_rx",
+                            {
+                                "port": self.port,
+                                "state": self._data_sock.state,
+                                "msgLen": len(msg),
+                                "msgHead": msg[:32].hex(),
+                                "outLen": len(ctrl_out[0]) if ctrl_out else 0,
+                                "outHead": ctrl_out[0][:32].hex() if ctrl_out else "",
+                            },
+                        )
                     for raw in ctrl_out:
                         self._kcp.send(raw)
                     for npkt in npackets:
-                        if self._async_packet_handler is not None:
-                            replies = self._async_packet_handler(npkt, self.queue_packet)
-                        elif self._packet_handler is not None:
-                            replies = self._packet_handler(npkt)
-                        else:
+                        try:
+                            if self._async_packet_handler is not None:
+                                replies = self._async_packet_handler(npkt, self.queue_packet)
+                            elif self._packet_handler is not None:
+                                replies = self._packet_handler(npkt)
+                            else:
+                                replies = []
+                        except Exception as exc:
+                            if self._on_event:
+                                self._on_event("dfs_data_error", {"port": self.port, "error": str(exc)})
                             replies = []
+                        if self._on_event:
+                            self._on_event(
+                                "dfs_data_npacket_rx",
+                                {"port": self.port, "len": len(npkt), "replyCount": len(replies)},
+                            )
                         for rep in replies:
                             self._kcp.send(self._data_sock.seal(rep))
 

@@ -595,17 +595,31 @@ class HyperVaultUdpServer:
                 {"ip": peer.addr[0], "service": ls.service_name, "privLen": len(inner.request.private_data)},
             )
             resp_priv = b""
-            if ls.service_name in (DFS_LOGICAL_SERVICE, FILE_LOGICAL_SERVICE) and inner.request.private_data:
-                try:
-                    uinfo = UserInfo.decode(inner.request.private_data)
-                    if uinfo.quick_peer_port_wire:
-                        ppr = PeerPortRequest.decode(uinfo.quick_peer_port_wire)
-                        ppresp = self._start_dfs_endpoint(peer, ls, ppr)
-                        resp_priv = encode_channel_frame(PROTO_RESPONSE_PEER_PORT, ppresp.encode())
-                    else:
-                        resp_priv = encode_rpc_user_info()
-                except Exception as exc:
-                    self._emit("dfs_request_error", {"error": str(exc)})
+            if ls.service_name in (DFS_LOGICAL_SERVICE, FILE_LOGICAL_SERVICE):
+                has_quick = False
+                u_app = ""
+                u_data_len = 0
+                if inner.request.private_data:
+                    try:
+                        uinfo = UserInfo.decode(inner.request.private_data)
+                        has_quick = bool(uinfo.quick_peer_port_wire)
+                        u_app = uinfo.app_id
+                        u_data_len = len(uinfo.user_data)
+                    except Exception as exc:
+                        self._emit("dfs_request_error", {"error": str(exc)})
+                self._emit(
+                    "dfs_user_info_rx",
+                    {
+                        "ip": peer.addr[0],
+                        "service": ls.service_name,
+                        "appId": u_app,
+                        "userDataLen": u_data_len,
+                        "hasQuickPeerPort": has_quick,
+                    },
+                )
+                # Always reply with UserInfo(serviceVersion="1.0") so JsonRpc.ClientTransport
+                # completes onChannelConfirmV2 cleanly and sends PROTO_REQUEST_PEER_PORT once.
+                resp_priv = encode_rpc_user_info()
             self._send_logical(
                 peer,
                 ls,
@@ -685,6 +699,16 @@ class HyperVaultUdpServer:
         if ls.service_name == NETWORKING_SERVICE_NAME:
             try:
                 prefix, pb_body = unwrap_networking_payload(body)
+                if len(prefix) == 1 and prefix[0] != 0:
+                    self._emit(
+                        "networking_non_sync_ignored",
+                        {
+                            "ip": peer.addr[0],
+                            "moduleId": prefix[0],
+                            "bodyLen": len(body),
+                        },
+                    )
+                    return
                 _kind, meta = parse_networking_envelope(pb_body)
                 if meta is not None:
                     if meta.device_name:
@@ -737,6 +761,16 @@ class HyperVaultUdpServer:
         if ls.service_name in (DFS_LOGICAL_SERVICE, FILE_LOGICAL_SERVICE):
             try:
                 cf = decode_channel_frame(body)
+                self._emit(
+                    "dfs_channel_rx",
+                    {
+                        "ip": peer.addr[0],
+                        "service": ls.service_name,
+                        "protoType": cf.protocol_type,
+                        "payloadLen": len(cf.payload),
+                        "hasMsgId": cf.has_message_id,
+                    },
+                )
                 if cf.protocol_type == PROTO_REQUEST_PEER_PORT:
                     req = PeerPortRequest.decode(cf.payload)
                     resp = self._start_dfs_endpoint(peer, ls, req)
