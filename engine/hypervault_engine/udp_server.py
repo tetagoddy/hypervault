@@ -517,7 +517,7 @@ class HyperVaultUdpServer:
                         "ip": peer.addr[0],
                         "reason": str(exc),
                         "frameLen": len(inner.auth_handshake.data),
-                        "shape": describe_protobuf_shape(inner.auth_handshake.data),
+                        "shape": describe_protobuf_shape(inner.auth_handshake.data, max_depth=4),
                     },
                 )
                 return
@@ -529,19 +529,23 @@ class HyperVaultUdpServer:
                     auth_handshake=AuthHandshakeFrame(key_index=inner.auth_handshake.key_index, data=reply_bytes),
                 ),
             )
-            self._emit(
-                "auth_step",
-                {
-                    "ip": peer.addr[0],
-                    "service": ls.service_name,
-                    "state": ls.auth_server._state,
-                    "family": ls.auth_server._family,
-                    "pairField": ls.auth_server._pair_field,
-                    "suiteId": ls.auth_server._suite_id,
-                    "cipher": ls.auth_server._cipher,
-                    "frameLen": len(inner.auth_handshake.data),
-                },
-            )
+            step_ev = {
+                "ip": peer.addr[0],
+                "service": ls.service_name,
+                "state": ls.auth_server._state,
+                "family": ls.auth_server._family,
+                "envType": ls.auth_server._env_type,
+                "hasEnvType": ls.auth_server._has_env_type,
+                "pairField": ls.auth_server._pair_field,
+                "suiteId": ls.auth_server._suite_id,
+                "kex": ls.auth_server._kex_algo,
+                "cipher": ls.auth_server._cipher,
+                "kpType": ls.auth_server._kp_type,
+                "frameLen": len(inner.auth_handshake.data),
+            }
+            if ls.auth_server._state == "WAIT_CLIENT_FINISHED":
+                step_ev["shape"] = describe_protobuf_shape(inner.auth_handshake.data, max_depth=4)
+            self._emit("auth_step", step_ev)
             if ls.auth_server.complete and ls.auth_server.result is not None:
                 res = ls.auth_server.result
                 ls.cipher = ConnectionCipher(res.session_key)

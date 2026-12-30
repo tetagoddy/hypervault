@@ -205,3 +205,48 @@ def test_account_pair_mirrors_non_default_family_and_shape_has_no_secrets():
     assert server.complete and server.result is not None
     assert server._family == 5
     assert server.result.session_key == res_c.session_key
+
+
+def test_account_pair_mirrors_hyperos4_f1_f2_envelope_and_decodes_peer_error():
+    from hypervault_engine import protobuf_wire as pb
+
+    ca_cert, ca_key = _make_shared_ca()
+    uid = "100008888"
+    nas_der, nas_key = make_leaf_with_ca(ca_cert, ca_key, uid, b"\x01" * 32, 20)
+    phone_der, phone_key = make_leaf_with_ca(ca_cert, ca_key, uid, b"\x02" * 32, 1)
+
+    server = AccountPairServer(
+        user_id=uid, cert3_der=nas_der, private_key=nas_key, intermediates=[ca_cert]
+    )
+    client = AccountPairClient(
+        user_id=uid,
+        cert3_der=phone_der,
+        private_key=phone_key,
+        intermediates=[ca_cert],
+        family=2,
+        env_type=4,
+    )
+
+    m1 = client.start()
+    assert len(m1) == 131
+    m2 = server.handle_frame(m1)
+    assert server._family == 2
+    assert server._env_type == 4
+    assert server._has_env_type is True
+    m3 = client.handle_server_notify(m2)
+    m4 = server.handle_frame(m3)
+    res_c = client.handle_server_finished(m4)
+    assert server.complete and server.result is not None
+    assert server.result.session_key == res_c.session_key
+
+    # Verify peer ErrorMessage decoding
+    err_env = (
+        pb.encode_uint(1, 2)
+        + pb.encode_uint(2, 1)
+        + pb.encode_message(3, pb.encode_uint(1, 3) + pb.encode_bytes(2, b"invalid msg type"))
+    )
+    server2 = AccountPairServer(
+        user_id=uid, cert3_der=nas_der, private_key=nas_key, intermediates=[ca_cert]
+    )
+    with pytest.raises(AuthError, match="code=3.*invalid msg type"):
+        server2.handle_frame(err_env)

@@ -3,7 +3,7 @@ name: hypervault
 # Synology DSM 7.x / Linux host-network deployment (parallel-safe defaults)
 services:
   hypervault:
-    image: hypervault:0.3.11
+    image: hypervault:0.3.12
     container_name: hypervault
     network_mode: host
     restart: unless-stopped

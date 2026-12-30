@@ -258,30 +258,39 @@ def verify_peer_certificate(
 # ---------------------------------------------------------------------------
 
 
-def _encode_suite(eph_pub_bytes: bytes, random32: bytes, suite_id: int = 1, cipher: int = 1) -> bytes:
-    kp = pb.encode_uint(1, 1) + pb.encode_bytes(2, eph_pub_bytes)
+def _encode_suite(
+    eph_pub_bytes: bytes,
+    random32: bytes,
+    suite_id: int = 1,
+    cipher: int = 1,
+    kex_algo: int = 1,
+    kp_type: int = 1,
+) -> bytes:
+    kp = pb.encode_uint(1, kp_type) + pb.encode_bytes(2, eph_pub_bytes)
     return (
         pb.encode_uint(1, suite_id)
         + pb.encode_bytes(2, random32)
-        + pb.encode_uint(3, 1)
+        + pb.encode_uint(3, kex_algo)
         + pb.encode_uint(4, cipher)
         + pb.encode_message(5, kp)
     )
 
 
-def _decode_suite(data: bytes) -> Tuple[bytes, bytes, int, int]:
+def _decode_suite(data: bytes) -> Tuple[bytes, bytes, int, int, int, int]:
     m = pb.decode_map(data)
-    suite_id = pb.first_uint(m, 1) or 1
+    suite_id = pb.first_uint(m, 1)
     random32 = pb.first_bytes(m, 2)
-    cipher = pb.first_uint(m, 4) or 1
+    kex_algo = pb.first_uint(m, 3)
+    cipher = pb.first_uint(m, 4)
     kp_raw = pb.first_bytes(m, 5)
     if len(random32) != 32 or not kp_raw:
         raise AuthError("invalid_handshake_material")
     kp = pb.decode_map(kp_raw)
+    kp_type = pb.first_uint(kp, 1)
     point = pb.first_bytes(kp, 2)
     if len(point) != 65 or point[0] != 0x04:
         raise AuthError("invalid_ec_point")
-    return random32, point, suite_id, cipher
+    return random32, point, suite_id, kex_algo, cipher, kp_type
 
 
 def _encode_flag(enabled: bool) -> bytes:
@@ -289,18 +298,47 @@ def _encode_flag(enabled: bool) -> bytes:
 
 
 def _encode_pair_envelope(
-    kind: int, field_number: int, body: bytes, *, family: int = 1, pair_field: int = 6
+    kind: int,
+    field_number: int,
+    body: bytes,
+    *,
+    family: int = 1,
+    env_type: int = 0,
+    has_env_type: bool = False,
+    pair_field: int = 6,
 ) -> bytes:
     pair_msg = pb.encode_uint(1, kind) + pb.encode_message(field_number, body)
-    hdr = pb.encode_uint(1, family) if family != 0 else b""
-    return hdr + pb.encode_message(pair_field, pair_msg)
+    parts: List[bytes] = []
+    if family != 0:
+        parts.append(pb.encode_uint(1, family))
+    if has_env_type:
+        parts.append(pb.encode_uint(2, env_type, omit_zero=False))
+    parts.append(pb.encode_message(pair_field, pair_msg))
+    return b"".join(parts)
 
 
-def _decode_pair_envelope(data: bytes) -> Tuple[int, int, int, Dict[int, List[pb.Field]]]:
+def _decode_pair_envelope(data: bytes) -> Tuple[int, int, bool, int, int, Dict[int, List[pb.Field]]]:
     if len(data) > MAX_AUTH_FRAME_BYTES:
         raise AuthError("auth_frame_too_large")
     env = pb.decode_map(data)
     family = pb.first_uint(env, 1)
+    has_env_type = False
+    env_type = 0
+    if 2 in env and env[2][-1].wire_type == pb.WIRE_VARINT:
+        has_env_type = True
+        env_type = pb.first_uint(env, 2)
+
+    if has_env_type and env_type == 1 and 3 in env and 6 not in env:
+        err_raw = pb.first_bytes(env, 3)
+        try:
+            em = pb.decode_map(err_raw)
+            err_code = pb.first_uint(em, 1)
+            err_msg = pb.first_bytes(em, 2).decode("utf-8", errors="replace")[:128]
+        except Exception:
+            err_code = -1
+            err_msg = "undecodable"
+        raise AuthError(f"peer_auth_error(code={err_code},msg={err_msg!r})")
+
     pair_field = 0
     pair_raw = b""
     if 6 in env:
@@ -310,7 +348,7 @@ def _decode_pair_envelope(data: bytes) -> Tuple[int, int, int, Dict[int, List[pb
             pair_raw = cand
     if not pair_raw:
         for fn, items in env.items():
-            if fn == 1:
+            if fn in (1, 2):
                 continue
             last = items[-1]
             if last.wire_type != pb.WIRE_BYTES or not isinstance(last.value, bytes):
@@ -329,7 +367,7 @@ def _decode_pair_envelope(data: bytes) -> Tuple[int, int, int, Dict[int, List[pb
         raise AuthError(f"missing_pair_message_family_{family}")
     pm = pb.decode_map(pair_raw)
     kind = pb.first_uint(pm, 1)
-    return family, pair_field, kind, pm
+    return family, env_type, has_env_type, pair_field, kind, pm
 
 
 def _encode_credential(cert_der: bytes, signature: bytes) -> bytes:
@@ -373,9 +411,13 @@ class AccountPairServer:
 
         self._state = "NEW"
         self._family: int = 1
+        self._env_type: int = 0
+        self._has_env_type: bool = False
         self._pair_field: int = 6
         self._suite_id: int = 1
+        self._kex_algo: int = 1
         self._cipher: int = 1
+        self._kp_type: int = 1
         self._eph: Optional[ec.EllipticCurvePrivateKey] = None
         self._client_random = b""
         self._server_random = b""
@@ -390,18 +432,25 @@ class AccountPairServer:
         return self._state == "COMPLETE" and self.result is not None
 
     def handle_frame(self, wire: bytes) -> bytes:
-        family, pair_field, kind, pm = _decode_pair_envelope(wire)
+        family, env_type, has_env_type, pair_field, kind, pm = _decode_pair_envelope(wire)
 
         if kind == 1:
             if self._state != "NEW":
                 raise AuthError("unexpected_session_state")
             self._family = family
+            self._env_type = env_type
+            self._has_env_type = has_env_type
             self._pair_field = pair_field
             notify_raw = pb.first_bytes(pm, 2)
             nm = pb.decode_map(notify_raw)
-            self._client_random, self._client_pub, self._suite_id, self._cipher = _decode_suite(
-                pb.first_bytes(nm, 1)
-            )
+            (
+                self._client_random,
+                self._client_pub,
+                self._suite_id,
+                self._kex_algo,
+                self._cipher,
+                self._kp_type,
+            ) = _decode_suite(pb.first_bytes(nm, 1))
             f2_raw = pb.first_bytes(nm, 2)
             if f2_raw:
                 self._peer_ticket_cap = pb.first_bool(pb.decode_map(f2_raw), 1)
@@ -435,6 +484,8 @@ class AccountPairServer:
                         self._server_random,
                         suite_id=self._suite_id,
                         cipher=self._cipher,
+                        kex_algo=self._kex_algo,
+                        kp_type=self._kp_type,
                     ),
                 )
                 + pb.encode_bytes(2, enc_cred)
@@ -442,12 +493,24 @@ class AccountPairServer:
                 + pb.encode_message(4, _encode_flag(False))
             )
             self._state = "WAIT_CLIENT_FINISHED"
-            return _encode_pair_envelope(2, 3, reply_body, family=self._family, pair_field=self._pair_field)
+            return _encode_pair_envelope(
+                2,
+                3,
+                reply_body,
+                family=self._family,
+                env_type=self._env_type,
+                has_env_type=self._has_env_type,
+                pair_field=self._pair_field,
+            )
 
         if kind == 3:
             if self._state != "WAIT_CLIENT_FINISHED":
                 raise AuthError("unexpected_session_state")
-            if family != self._family or pair_field != self._pair_field:
+            if (
+                family != self._family
+                or pair_field != self._pair_field
+                or (self._has_env_type and env_type != self._env_type)
+            ):
                 raise AuthError("handshake_family_mismatch")
             fin_raw = pb.first_bytes(pm, 4)
             fm = pb.decode_map(fin_raw)
@@ -491,7 +554,13 @@ class AccountPairServer:
             )
             self._state = "COMPLETE"
             return _encode_pair_envelope(
-                4, 5, pb.encode_bytes(1, proof), family=self._family, pair_field=self._pair_field
+                4,
+                5,
+                pb.encode_bytes(1, proof),
+                family=self._family,
+                env_type=self._env_type,
+                has_env_type=self._has_env_type,
+                pair_field=self._pair_field,
             )
 
         raise AuthError(f"unsupported_handshake_kind_{kind}")
@@ -509,6 +578,7 @@ class AccountPairClient:
         intermediates: List[x509.Certificate],
         request_ticket: bool = True,
         family: int = 1,
+        env_type: Optional[int] = None,
         pair_field: int = 6,
     ) -> None:
         self._user_id = user_id
@@ -517,6 +587,8 @@ class AccountPairClient:
         self._intermediates = list(intermediates)
         self._request_ticket = request_ticket
         self._family = family
+        self._has_env_type = env_type is not None
+        self._env_type = env_type if env_type is not None else 0
         self._pair_field = pair_field
 
         self._eph = ec.generate_private_key(ec.SECP256R1())
@@ -540,14 +612,24 @@ class AccountPairClient:
             + pb.encode_message(2, _encode_flag(self._request_ticket))
             + pb.encode_message(3, _encode_flag(False))
         )
-        return _encode_pair_envelope(1, 2, notify, family=self._family, pair_field=self._pair_field)
+        return _encode_pair_envelope(
+            1,
+            2,
+            notify,
+            family=self._family,
+            env_type=self._env_type,
+            has_env_type=self._has_env_type,
+            pair_field=self._pair_field,
+        )
 
     def handle_server_notify(self, wire: bytes) -> bytes:
-        _family, _pair_field, kind, pm = _decode_pair_envelope(wire)
+        _family, _env_type, _has_env_type, _pair_field, kind, pm = _decode_pair_envelope(wire)
         if kind != 2:
             raise AuthError("expected_server_notify")
         rm = pb.decode_map(pb.first_bytes(pm, 3))
-        self._server_random, self._server_pub, _suite_id, _cipher = _decode_suite(pb.first_bytes(rm, 1))
+        self._server_random, self._server_pub, _suite_id, _kex_algo, _cipher, _kp_type = _decode_suite(
+            pb.first_bytes(rm, 1)
+        )
         enc_cred = pb.first_bytes(rm, 2)
         server_eph = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), self._server_pub)
         self._ecdh_secret = self._eph.exchange(ec.ECDH(), server_eph)
@@ -576,11 +658,17 @@ class AccountPairClient:
         )
         enc_client = aes_gcm_seal(self._ecdh_secret, _encode_credential(self._cert3_der, sig))
         return _encode_pair_envelope(
-            3, 4, pb.encode_bytes(1, enc_client), family=self._family, pair_field=self._pair_field
+            3,
+            4,
+            pb.encode_bytes(1, enc_client),
+            family=self._family,
+            env_type=self._env_type,
+            has_env_type=self._has_env_type,
+            pair_field=self._pair_field,
         )
 
     def handle_server_finished(self, wire: bytes) -> AuthResult:
-        _family, _pair_field, kind, pm = _decode_pair_envelope(wire)
+        _family, _env_type, _has_env_type, _pair_field, kind, pm = _decode_pair_envelope(wire)
         if kind != 4:
             raise AuthError("expected_server_finished")
         proof_enc = pb.first_bytes(pb.decode_map(pb.first_bytes(pm, 5)), 1)
