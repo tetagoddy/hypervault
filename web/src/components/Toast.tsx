@@ -29,7 +29,7 @@ export function ToastStack({
           </span>
           <span style={{ lineHeight: 1.35 }}>{t.text}</span>
           <button
-            className="btn-ghost btn-icon"
+            className="btn btn-ghost btn-icon"
             style={{ width: 22, height: 22, marginLeft: 2, flexShrink: 0 }}
             onClick={() => onDismiss(t.id)}
             aria-label="关闭提示"

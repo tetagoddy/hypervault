@@ -383,7 +383,8 @@ a:focus-visible {
   min-width: 0;
 }
 
-.mobile-menu-btn {
+.mobile-menu-btn,
+.btn.mobile-menu-btn {
   display: none;
 }
 
@@ -1162,7 +1163,8 @@ tbody tr:last-child td {
     backdrop-filter: blur(2px);
     z-index: 25;
   }
-  .mobile-menu-btn {
+  .mobile-menu-btn,
+  .btn.mobile-menu-btn {
     display: inline-flex;
   }
   .topbar {

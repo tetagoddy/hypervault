@@ -121,7 +121,7 @@ export function FileBrowserModal({
             <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>文件浏览 — {context.title}</h3>
             <div className="row" style={{ marginTop: 4, gap: 4, fontSize: 12, color: 'var(--muted)' }}>
               <button
-                className="btn-ghost btn-sm"
+                className="btn btn-ghost btn-sm"
                 style={{ padding: '2px 8px', borderRadius: 999 }}
                 onClick={() => void loadDir(context.accountId, context.rootRel)}
               >
@@ -133,7 +133,7 @@ export function FileBrowserModal({
                   <span key={target} className="row" style={{ gap: 4 }}>
                     <span>/</span>
                     <button
-                      className="btn-ghost btn-sm"
+                      className="btn btn-ghost btn-sm"
                       style={{ padding: '2px 8px', borderRadius: 999 }}
                       onClick={() => void loadDir(context.accountId, target)}
                     >

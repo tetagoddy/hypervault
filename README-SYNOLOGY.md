@@ -1,6 +1,6 @@
 # HyperVault 群晖 DSM 7.x 部署指南
 
-本镜像（`hypervault:0.3.3`）为完全原创的 **MIT 协议洁净室自研项目**，默认端口与现有常见备份容器错开（`8868/tcp`、`49521/udp`、`1446/tcp`），可安全并行测试。
+本镜像（`hypervault:0.3.4`）为完全原创的 **MIT 协议洁净室自研项目**，默认端口与现有常见备份容器错开（`8868/tcp`、`49521/udp`、`1446/tcp`），可安全并行测试。
 
 ## 目录说明
 
@@ -13,7 +13,7 @@
 1. 导入离线镜像：
    ```bash
    cd /volume1/docker/hypervault
-   sudo docker load -i hypervault-0.3.3-amd64.tar
+   sudo docker load -i hypervault-0.3.4-amd64.tar
    ```
 2. 启动容器：
    ```bash

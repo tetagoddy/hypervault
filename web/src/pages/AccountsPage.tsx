@@ -250,7 +250,7 @@ export function AccountsPage({
                 <div className="row" style={{ gap: 5 }}>
                   <span>端口：</span>
                   <button
-                    className="btn-ghost btn-sm mono"
+                    className="btn btn-ghost btn-sm mono"
                     style={{ padding: '2px 7px', fontSize: 11.5, borderRadius: 999 }}
                     title="点击复制端口"
                     onClick={async () => {

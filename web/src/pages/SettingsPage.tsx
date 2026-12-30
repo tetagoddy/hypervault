@@ -292,7 +292,7 @@ export function SettingsPage({
                 <div key={k} className="row-between">
                   <span className="stat-sub">{k}</span>
                   <button
-                    className="btn-ghost btn-sm mono"
+                    className="btn btn-ghost btn-sm mono"
                     style={{ padding: '2px 8px', fontSize: 11.5, borderRadius: 999 }}
                     onClick={async () => {
                       const ok = await copyToClipboard(v);
