@@ -171,3 +171,37 @@ def test_verified_key_cache_replay_and_ttl():
     # Expired entry rejected
     ticket2 = aes_gcm_seal(tkey, b"reauth-2")
     assert cache.verify_cached("abcd1234", ticket2, now=120.0) is None
+
+
+def test_account_pair_mirrors_non_default_family_and_shape_has_no_secrets():
+    from hypervault_engine.protobuf_wire import describe_protobuf_shape
+
+    ca_cert, ca_key = _make_shared_ca()
+    uid = "100008888"
+    nas_der, nas_key = make_leaf_with_ca(ca_cert, ca_key, uid, b"\x01" * 32, 20)
+    phone_der, phone_key = make_leaf_with_ca(ca_cert, ca_key, uid, b"\x02" * 32, 1)
+
+    server = AccountPairServer(
+        user_id=uid, cert3_der=nas_der, private_key=nas_key, intermediates=[ca_cert]
+    )
+    client = AccountPairClient(
+        user_id=uid, cert3_der=phone_der, private_key=phone_key, intermediates=[ca_cert], family=5
+    )
+
+    m1 = client.start()
+    shape = describe_protobuf_shape(m1)
+    assert "f1=5" in shape
+    assert "bytes(32)" in shape
+    assert "f5=bytes(69)" in shape
+    assert "bytes(65)" in describe_protobuf_shape(m1, max_depth=4)
+    assert client._client_random.hex() not in shape
+    assert client._client_pub.hex() not in shape
+
+    m2 = server.handle_frame(m1)
+    m3 = client.handle_server_notify(m2)
+    m4 = server.handle_frame(m3)
+    res_c = client.handle_server_finished(m4)
+
+    assert server.complete and server.result is not None
+    assert server._family == 5
+    assert server.result.session_key == res_c.session_key

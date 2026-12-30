@@ -80,6 +80,7 @@ from .framing import (
     unpack_logical_payload,
 )
 from .kcp import CMD_ACK, CMD_PUSH, CMD_WASK, CMD_WINS, KCP_CONV, KCP_HEADER, KcpSession
+from .protobuf_wire import describe_protobuf_shape
 from .storage_adapter import StorageAdapter
 
 
@@ -512,7 +513,12 @@ class HyperVaultUdpServer:
             except AuthError as exc:
                 self._emit(
                     "auth_failed",
-                    {"ip": peer.addr[0], "reason": str(exc), "frameLen": len(inner.auth_handshake.data)},
+                    {
+                        "ip": peer.addr[0],
+                        "reason": str(exc),
+                        "frameLen": len(inner.auth_handshake.data),
+                        "shape": describe_protobuf_shape(inner.auth_handshake.data),
+                    },
                 )
                 return
             self._send_logical(
@@ -523,7 +529,19 @@ class HyperVaultUdpServer:
                     auth_handshake=AuthHandshakeFrame(key_index=inner.auth_handshake.key_index, data=reply_bytes),
                 ),
             )
-            self._emit("auth_step", {"ip": peer.addr[0], "service": ls.service_name, "state": ls.auth_server._state})
+            self._emit(
+                "auth_step",
+                {
+                    "ip": peer.addr[0],
+                    "service": ls.service_name,
+                    "state": ls.auth_server._state,
+                    "family": ls.auth_server._family,
+                    "pairField": ls.auth_server._pair_field,
+                    "suiteId": ls.auth_server._suite_id,
+                    "cipher": ls.auth_server._cipher,
+                    "frameLen": len(inner.auth_handshake.data),
+                },
+            )
             if ls.auth_server.complete and ls.auth_server.result is not None:
                 res = ls.auth_server.result
                 ls.cipher = ConnectionCipher(res.session_key)
@@ -644,15 +662,15 @@ class HyperVaultUdpServer:
                         peer.metadata.device_id_short = meta.device_id_short
                 reply = build_networking_reply(self._own_trusted_info())
                 self._send_user_payload(peer, ls, reply)
-                self._emit(
-                    "networking_sync_replied",
-                    {
-                        "ip": peer.addr[0],
-                        "marketName": peer.metadata.market_name,
-                        "model": peer.metadata.model_name,
-                        "deviceId": peer.metadata.device_id_short,
-                    },
-                )
+                reply_ev = {
+                    "ip": peer.addr[0],
+                    "marketName": peer.metadata.market_name,
+                    "model": peer.metadata.model_name,
+                    "deviceId": peer.metadata.device_id_short,
+                }
+                if meta is None:
+                    reply_ev["shape"] = describe_protobuf_shape(body, max_depth=2)
+                self._emit("networking_sync_replied", reply_ev)
             except Exception as exc:
                 self._emit("networking_sync_error", {"error": str(exc)})
             return
