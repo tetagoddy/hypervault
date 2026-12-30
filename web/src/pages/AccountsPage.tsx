@@ -1,0 +1,344 @@
+import { useEffect, useState } from 'react';
+import { Copy, Edit3, Pause, Play, Plus, QrCode, Trash2, X } from 'lucide-react';
+import { AccountView, apiFetch, copyToClipboard, formatBytes } from '../api';
+import { ConfirmModal } from '../components/ConfirmModal';
+import { QRModal } from '../components/QRModal';
+
+const IPV4_RE = /^(\d{1,3}\.){3}\d{1,3}$/;
+
+export function AccountsPage({
+  accounts,
+  onRefresh,
+  notify,
+}: {
+  accounts: AccountView[];
+  onRefresh: () => Promise<void>;
+  notify: (k: 'ok' | 'err' | 'info', t: string) => void;
+}) {
+  const [creating, setCreating] = useState(false);
+  const [qrAccountId, setQrAccountId] = useState<string | null>(null);
+  const [targetInputs, setTargetInputs] = useState<Record<string, string>>({});
+  const [editTarget, setEditTarget] = useState<AccountView | null>(null);
+  const [editLabel, setEditLabel] = useState('');
+  const [editDisplayName, setEditDisplayName] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<AccountView | null>(null);
+
+  const qrAccount = accounts.find((a) => a.id === qrAccountId) || null;
+
+  useEffect(() => {
+    if (qrAccount && qrAccount.qr.state === 'confirmed') {
+      const t = setTimeout(() => {
+        setQrAccountId(null);
+        notify('ok', `账号 ${qrAccount.label} 授权成功`);
+        void onRefresh();
+      }, 900);
+      return () => clearTimeout(t);
+    }
+  }, [qrAccount, notify, onRefresh]);
+
+  useEffect(() => {
+    if (!editTarget) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setEditTarget(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [editTarget]);
+
+  const createAccount = async () => {
+    setCreating(true);
+    try {
+      const res = await apiFetch<AccountView>('/api/v1/accounts', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      await onRefresh();
+      notify('ok', `已创建账号槽位：${res.label}`);
+    } catch (e: unknown) {
+      notify('err', e instanceof Error ? e.message : '创建失败');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const startQR = async (id: string) => {
+    try {
+      await apiFetch(`/api/v1/accounts/${id}/qr/start`, { method: 'POST' });
+      setQrAccountId(id);
+      await onRefresh();
+    } catch (e: unknown) {
+      notify('err', e instanceof Error ? e.message : '拉取二维码失败');
+    }
+  };
+
+  const cancelQR = async (id: string) => {
+    setQrAccountId(null);
+    try {
+      await apiFetch(`/api/v1/accounts/${id}/qr/cancel`, { method: 'POST' });
+      await onRefresh();
+    } catch {
+      // ignore cancel errors
+    }
+  };
+
+  const togglePause = async (acct: AccountView) => {
+    try {
+      await apiFetch(`/api/v1/accounts/${acct.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ paused: !acct.paused }),
+      });
+      await onRefresh();
+      notify('ok', acct.paused ? `已恢复 ${acct.label}` : `已暂停 ${acct.label}`);
+    } catch (e: unknown) {
+      notify('err', e instanceof Error ? e.message : '操作失败');
+    }
+  };
+
+  const addDirectedTarget = async (acct: AccountView) => {
+    const ip = (targetInputs[acct.id] || '').trim();
+    if (!IPV4_RE.test(ip)) {
+      notify('err', '请输入有效的 IPv4 地址，例如 192.168.8.102');
+      return;
+    }
+    const next = Array.from(new Set([...(acct.directedTargets || []), ip]));
+    await apiFetch(`/api/v1/accounts/${acct.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ directedTargets: next }),
+    });
+    setTargetInputs((prev) => ({ ...prev, [acct.id]: '' }));
+    await onRefresh();
+    notify('ok', `已添加定向连接地址 ${ip}`);
+  };
+
+  const removeDirectedTarget = async (acct: AccountView, ip: string) => {
+    const next = (acct.directedTargets || []).filter((x) => x !== ip);
+    await apiFetch(`/api/v1/accounts/${acct.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ directedTargets: next }),
+    });
+    await onRefresh();
+  };
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1 className="page-title">小米账号</h1>
+          <p className="page-desc">可同时绑定多个小米账号，各自拥有独立备份目录、设备证书与传输端口。</p>
+        </div>
+        <button className="btn btn-primary" onClick={createAccount} disabled={creating}>
+          <Plus size={15} /> {creating ? '正在创建...' : '添加账号槽位'}
+        </button>
+      </div>
+
+      {accounts.length === 0 ? (
+        <div className="card empty-state">
+          <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text)', marginBottom: 6 }}>还没有小米账号槽位</div>
+          <div style={{ marginBottom: 14 }}>点击右上角「添加账号槽位」，再用手机小米账号扫码即可开始接收备份。</div>
+          <button className="btn btn-primary" onClick={createAccount} disabled={creating}>
+            <Plus size={14} /> 立即添加第一个账号
+          </button>
+        </div>
+      ) : (
+        <div className="grid-2">
+          {accounts.map((acct) => (
+            <div className="card" key={acct.id}>
+              <div className="row-between" style={{ marginBottom: 12 }}>
+                <div>
+                  <div className="row" style={{ gap: 8 }}>
+                    <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>{acct.label}</h3>
+                    {acct.paused ? (
+                      <span className="badge badge-warn">已暂停</span>
+                    ) : acct.authenticated ? (
+                      <span className="badge badge-ok">已就绪</span>
+                    ) : (
+                      <span className="badge badge-neutral">待扫码</span>
+                    )}
+                  </div>
+                  <div className="stat-sub" style={{ marginTop: 3 }}>
+                    NAS 广播名：<strong style={{ color: 'var(--text-2)' }}>{acct.displayName}</strong>
+                  </div>
+                </div>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setEditTarget(acct);
+                    setEditLabel(acct.label);
+                    setEditDisplayName(acct.displayName);
+                  }}
+                >
+                  <Edit3 size={12} /> 编辑
+                </button>
+              </div>
+
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                  gap: 8,
+                  padding: '10px 12px',
+                  borderRadius: 8,
+                  background: 'var(--bg-subtle)',
+                  fontSize: 12.5,
+                  marginBottom: 12,
+                }}
+              >
+                <div className="row" style={{ gap: 6 }}>
+                  <span className={`dot ${acct.engineRunning ? 'ok' : 'danger'}`} />
+                  <span>发现与认证：{acct.engineRunning ? '运行中' : '未启动'}</span>
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <span className={`dot ${acct.smbRunning !== false ? 'ok' : 'danger'}`} />
+                  <span>存储服务：{acct.smbRunning !== false ? '运行中' : '未就绪'}</span>
+                </div>
+                <div>
+                  账号：<span className="mono">{acct.userIdMasked || '未绑定'}</span>
+                </div>
+                <div>
+                  DID：<span className="mono">{acct.didShort || '—'}</span>
+                </div>
+                <div className="row" style={{ gap: 5 }}>
+                  <span>端口：</span>
+                  <button
+                    className="btn-ghost btn-sm mono"
+                    style={{ padding: '1px 5px', fontSize: 11.5 }}
+                    title="点击复制端口"
+                    onClick={async () => {
+                      const ok = await copyToClipboard(`KCP ${acct.kcpPort} / SMB ${acct.smbPort}`);
+                      notify(ok ? 'ok' : 'err', ok ? '已复制端口信息' : '复制失败');
+                    }}
+                  >
+                    {acct.kcpPort} / {acct.smbPort} <Copy size={11} />
+                  </button>
+                </div>
+                <div className="num">
+                  流量：收 {formatBytes(acct.smbRxBytes)} / 发 {formatBytes(acct.smbTxBytes)}
+                </div>
+              </div>
+
+              {/* Directed targets */}
+              <div className="field" style={{ marginBottom: 14 }}>
+                <label>定向连接 IP（可选，用于跨网段或搜索不到 NAS 时）</label>
+                <div className="row" style={{ flexWrap: 'nowrap' }}>
+                  <input
+                    className="input mono"
+                    placeholder="输入手机局域网 IP，例如 192.168.8.102"
+                    value={targetInputs[acct.id] || ''}
+                    onChange={(e) => setTargetInputs((prev) => ({ ...prev, [acct.id]: e.target.value }))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void addDirectedTarget(acct);
+                    }}
+                  />
+                  <button className="btn btn-sm" onClick={() => void addDirectedTarget(acct)}>
+                    添加
+                  </button>
+                </div>
+                {acct.directedTargets && acct.directedTargets.length > 0 && (
+                  <div className="row" style={{ marginTop: 7 }}>
+                    {acct.directedTargets.map((ip) => (
+                      <span key={ip} className="badge badge-neutral mono" style={{ gap: 6 }}>
+                        {ip}
+                        <button
+                          type="button"
+                          onClick={() => void removeDirectedTarget(acct, ip)}
+                          style={{ border: 0, background: 'transparent', cursor: 'pointer', padding: 0, display: 'inline-flex' }}
+                          aria-label={`移除 ${ip}`}
+                        >
+                          <X size={11} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="row">
+                <button className="btn btn-primary btn-sm" onClick={() => void startQR(acct.id)}>
+                  <QrCode size={13} /> {acct.authenticated ? '重新扫码' : '扫码绑定'}
+                </button>
+                <button className="btn btn-sm" onClick={() => void togglePause(acct)}>
+                  {acct.paused ? <Play size={13} /> : <Pause size={13} />}
+                  {acct.paused ? '恢复接收' : '暂停接收'}
+                </button>
+                <button className="btn btn-danger btn-sm" onClick={() => setDeleteTarget(acct)}>
+                  <Trash2 size={13} /> 移除
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <QRModal account={qrAccount} onRetry={startQR} onCancel={cancelQR} notify={notify} />
+
+      {editTarget && (
+        <div className="modal-backdrop" onClick={() => setEditTarget(null)}>
+          <div className="modal" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+            <div className="row-between" style={{ marginBottom: 12 }}>
+              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>编辑账号信息</h3>
+              <button className="btn btn-ghost btn-icon" onClick={() => setEditTarget(null)} aria-label="关闭">
+                <X size={15} />
+              </button>
+            </div>
+            <div className="field">
+              <label>账号备注名称</label>
+              <input className="input" value={editLabel} onChange={(e) => setEditLabel(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>手机端显示的 NAS 名称</label>
+              <input className="input" value={editDisplayName} onChange={(e) => setEditDisplayName(e.target.value)} />
+            </div>
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button className="btn" onClick={() => setEditTarget(null)}>取消</button>
+              <button
+                className="btn btn-primary"
+                onClick={async () => {
+                  try {
+                    await apiFetch(`/api/v1/accounts/${editTarget.id}`, {
+                      method: 'PATCH',
+                      body: JSON.stringify({
+                        label: editLabel.trim(),
+                        displayName: editDisplayName.trim(),
+                      }),
+                    });
+                    setEditTarget(null);
+                    await onRefresh();
+                    notify('ok', '账号信息已更新');
+                  } catch (e: unknown) {
+                    notify('err', e instanceof Error ? e.message : '更新失败');
+                  }
+                }}
+              >
+                保存
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title="移除小米账号槽位"
+        message={deleteTarget ? `确认移除「${deleteTarget.label}」？将停止该账号的发现与存储进程并清理云端授权凭证。` : ''}
+        confirmText="确认移除"
+        danger
+        checkboxLabel="同时永久删除该账号目录下的所有备份文件"
+        defaultChecked={false}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={async (deleteData) => {
+          if (!deleteTarget) return;
+          try {
+            await apiFetch(`/api/v1/accounts/${deleteTarget.id}?deleteData=${deleteData ? 'true' : 'false'}`, {
+              method: 'DELETE',
+            });
+            setDeleteTarget(null);
+            await onRefresh();
+            notify('ok', '账号已移除');
+          } catch (e: unknown) {
+            notify('err', e instanceof Error ? e.message : '移除失败');
+          }
+        }}
+      />
+    </div>
+  );
+}

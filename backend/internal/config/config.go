@@ -10,7 +10,17 @@ import (
 	"sync"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
+
+// WebhookConfig defines optional HTTP notification delivery.
+type WebhookConfig struct {
+	Enabled        bool   `json:"enabled"`
+	URL            string `json:"url"`
+	Preset         string `json:"preset"` // generic | bark | feishu | dingtalk | wechat | ntfy
+	OnBackupDone   bool   `json:"onBackupDone"`
+	OnRetentionRun bool   `json:"onRetentionRun"`
+	OnLowSpace     bool   `json:"onLowSpace"`
+}
 
 // RetentionPolicy defines automated snapshot pruning behavior.
 type RetentionPolicy struct {
@@ -23,13 +33,15 @@ type RetentionPolicy struct {
 
 // Settings are user-editable runtime settings persisted under DATA_DIR/settings.json.
 type Settings struct {
-	DisplayName   string          `json:"displayName"`
-	WebUser       string          `json:"webUser"`
-	PasswordHash  string          `json:"passwordHash,omitempty"` // scrypt hash; empty disables login if AuthRequired=false
-	AuthRequired  bool            `json:"authRequired"`
-	AllowCIDRs    []string        `json:"allowCidrs"`
-	Retention     RetentionPolicy `json:"retention"`
-	LastScheduled string          `json:"lastScheduled,omitempty"`
+	DisplayName    string          `json:"displayName"`
+	WebUser        string          `json:"webUser"`
+	PasswordHash   string          `json:"passwordHash,omitempty"` // scrypt hash; empty disables login if AuthRequired=false
+	AuthRequired   bool            `json:"authRequired"`
+	AllowCIDRs     []string        `json:"allowCidrs"`
+	LowSpaceWarnGB int             `json:"lowSpaceWarnGb"`
+	Webhook        WebhookConfig   `json:"webhook"`
+	Retention      RetentionPolicy `json:"retention"`
+	LastScheduled  string          `json:"lastScheduled,omitempty"`
 }
 
 // Config combines env-derived deployment settings and persistent Settings.
@@ -114,10 +126,17 @@ func Load() (*Config, error) {
 		EnvWebUser:   envStr("WEB_USER", "admin"),
 		EnvWebPass:   os.Getenv("WEB_PASSWORD"),
 		Settings: Settings{
-			DisplayName:  envStr("DISPLAY_NAME", "HyperVault NAS"),
-			WebUser:      envStr("WEB_USER", "admin"),
-			AuthRequired: false,
-			AllowCIDRs:   defaultAllowCIDRs(),
+			DisplayName:    envStr("DISPLAY_NAME", "HyperVault NAS"),
+			WebUser:        envStr("WEB_USER", "admin"),
+			AuthRequired:   false,
+			AllowCIDRs:     defaultAllowCIDRs(),
+			LowSpaceWarnGB: 50,
+			Webhook: WebhookConfig{
+				Preset:         "generic",
+				OnBackupDone:   true,
+				OnRetentionRun: true,
+				OnLowSpace:     true,
+			},
 			Retention: RetentionPolicy{
 				Enabled:      false,
 				ScheduleTime: "03:30",
@@ -140,6 +159,8 @@ func Load() (*Config, error) {
 
 	settingsPath := cfg.SettingsPath()
 	if data, err := os.ReadFile(settingsPath); err == nil {
+		var rawMap map[string]json.RawMessage
+		_ = json.Unmarshal(data, &rawMap)
 		var loaded Settings
 		if json.Unmarshal(data, &loaded) == nil {
 			if loaded.DisplayName != "" {
@@ -152,6 +173,15 @@ func Load() (*Config, error) {
 			cfg.Settings.AuthRequired = loaded.AuthRequired
 			if len(loaded.AllowCIDRs) > 0 {
 				cfg.Settings.AllowCIDRs = loaded.AllowCIDRs
+			}
+			if _, ok := rawMap["lowSpaceWarnGb"]; ok && loaded.LowSpaceWarnGB >= 0 {
+				cfg.Settings.LowSpaceWarnGB = loaded.LowSpaceWarnGB
+			}
+			if _, ok := rawMap["webhook"]; ok {
+				if loaded.Webhook.Preset == "" {
+					loaded.Webhook.Preset = "generic"
+				}
+				cfg.Settings.Webhook = loaded.Webhook
 			}
 			if loaded.Retention.ScheduleTime != "" {
 				cfg.Settings.Retention = loaded.Retention

@@ -1,21 +1,13 @@
-export interface Overview {
-  version: string;
-  hostIp: string;
-  accountCount: number;
-  onlinePeers: number;
-  snapshotCount: number;
-  backupBytes: number;
-  diskTotalBytes: number;
-  diskFreeBytes: number;
-  smbRxRate: number;
-  smbTxRate: number;
-  fuseAvailable: boolean;
-  fuseReason: string;
-  activeRestores: number;
-  displayName: string;
-  kcpPortBase: number;
-  smbPortBase: number;
-}
+export type ThemePref = 'system' | 'light' | 'dark';
+
+export type Page =
+  | 'overview'
+  | 'accounts'
+  | 'backups'
+  | 'trash'
+  | 'retention'
+  | 'diagnostics'
+  | 'settings';
 
 export interface PeerInfo {
   ip: string;
@@ -31,7 +23,7 @@ export interface PeerInfo {
 
 export interface QRState {
   active: boolean;
-  state: string;
+  state: 'idle' | 'waiting' | 'scanned' | 'confirmed' | 'failed' | 'cancelled';
   qrUrl?: string;
   loginUrl?: string;
   expiresSeconds?: number;
@@ -49,6 +41,8 @@ export interface AccountView {
   createdAt: string;
   kcpPort: number;
   smbPort: number;
+  smbInnerPort?: number;
+  smbRunning?: boolean;
   authenticated: boolean;
   engineRunning: boolean;
   userIdMasked?: string;
@@ -68,38 +62,87 @@ export interface Snapshot {
   deviceDir: string;
   deviceId: string;
   deviceName: string;
-  kind: string;
+  kind: 'full' | 'app' | 'album';
   name: string;
   path: string;
-  status: string;
+  status: 'complete' | 'descriptor_only' | 'in_progress';
   hasDescriptor: boolean;
   hasEndMarker: boolean;
   totalBytes: number;
   fileCount: number;
   modTime: string;
+  pinned?: boolean;
+  note?: string;
 }
 
-export interface VerifyItemResult {
-  fileName: string;
+export interface AccountStorageItem {
+  accountId: string;
+  label: string;
+  bytes: number;
+  snapshotCount: number;
+}
+
+export interface Overview {
+  version: string;
+  hostIp: string;
+  accountCount: number;
+  onlinePeers: number;
+  snapshotCount: number;
+  backupBytes: number;
+  diskTotalBytes: number;
+  diskFreeBytes: number;
+  smbRxRate: number;
+  smbTxRate: number;
+  fuseAvailable: boolean;
+  fuseReason: string;
+  activeRestores: number;
   displayName: string;
-  mode: string;
-  chunkCount: number;
-  expectedBytes: number;
-  actualBytes: number;
-  ok: boolean;
-  error?: string;
+  kcpPortBase: number;
+  smbPortBase: number;
+  accountStorage?: AccountStorageItem[];
+  recentSnapshots?: Snapshot[];
+  trashCount?: number;
+  trashBytes?: number;
+  lowSpaceWarnGb?: number;
+  lowSpaceAlert?: boolean;
+}
+
+export interface DescriptorItem {
+  name: string;
+  packageName?: string;
+  fileName: string;
+  size: number;
   md5?: string;
+}
+
+export interface DescriptorData {
+  deviceName?: string;
+  osVersion?: string;
+  createdAt?: string;
+  backupType?: string;
+  items: DescriptorItem[];
+  parseSource: string;
 }
 
 export interface VerifyReport {
   snapshotPath: string;
-  status: string;
+  status: 'passed' | 'warning' | 'failed';
   checkedAt: string;
   totalItems: number;
   passedItems: number;
   failedItems: number;
   totalBytes: number;
-  items: VerifyItemResult[];
+  items: {
+    fileName: string;
+    displayName: string;
+    mode: string;
+    chunkCount: number;
+    expectedBytes: number;
+    actualBytes: number;
+    ok: boolean;
+    error?: string;
+    md5?: string;
+  }[];
 }
 
 export interface FileEntry {
@@ -110,12 +153,22 @@ export interface FileEntry {
   modTime: string;
 }
 
+export interface RestoreTask {
+  taskId: string;
+  accountId: string;
+  sourceDeviceId: string;
+  targetDeviceId: string;
+  snapshotName: string;
+  mountPath: string;
+  createdAt: string;
+}
+
 export interface TrashItem {
   id: string;
   accountId: string;
   deviceName: string;
   snapshotName: string;
-  originalPath: string;
+  originalRelPath: string;
   sizeBytes: number;
   deletedAt: string;
 }
@@ -128,31 +181,86 @@ export interface RetentionPolicy {
   moveToTrash: boolean;
 }
 
+export interface RetentionRunResult {
+  dryRun: boolean;
+  evaluatedAt: string;
+  freedBytes: number;
+  candidates: {
+    accountId: string;
+    deviceId: string;
+    deviceName: string;
+    snapshotName: string;
+    path: string;
+    sizeBytes: number;
+    reason: string;
+  }[];
+  errors?: string[];
+}
+
+export interface SelfTestCheck {
+  id: string;
+  name: string;
+  status: 'ok' | 'warn' | 'error';
+  detail: string;
+}
+
+export interface SelfTestReport {
+  checkedAt: string;
+  overall: 'ok' | 'warn' | 'error';
+  checks: SelfTestCheck[];
+}
+
+export interface WebhookConfig {
+  enabled: boolean;
+  url: string;
+  preset: 'generic' | 'bark' | 'feishu' | 'dingtalk' | 'wechat' | 'ntfy';
+  onBackupDone: boolean;
+  onRetentionRun: boolean;
+  onLowSpace: boolean;
+}
+
+export interface SettingsData {
+  displayName: string;
+  webUser: string;
+  authRequired: boolean;
+  allowCidrs: string[];
+  lowSpaceWarnGb: number;
+  webhook: WebhookConfig;
+  dataDir: string;
+  backupDir: string;
+  runDir: string;
+  hostIp: string;
+  kcpPortBase: number;
+  smbPortBase: number;
+}
+
 export interface LogEntry {
   seq: number;
   ts: string;
-  level: string;
+  level: 'info' | 'warn' | 'error';
   source: string;
   accountId?: string;
   message: string;
   data?: Record<string, unknown>;
 }
 
-export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+export async function apiFetch<T>(url: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(url, {
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    ...init,
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(opts?.headers || {}) },
+    ...opts,
   });
-  if (res.status === 401) {
-    throw new Error('UNAUTHORIZED');
-  }
-  const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    let msg = `请求失败 (${res.status})`;
+    try {
+      const body = await res.json();
+      if (body?.error) msg = body.error;
+    } catch {
+      // ignore non-json body
+    }
+    throw new Error(msg);
   }
-  return data as T;
+  return res.json() as Promise<T>;
 }
 
 export function formatBytes(bytes: number): string {
@@ -164,18 +272,66 @@ export function formatBytes(bytes: number): string {
     val /= 1024;
     idx++;
   }
-  return `${val.toFixed(val >= 100 || idx === 0 ? 0 : 1)} ${units[idx]}`;
+  return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }
 
-export function formatRate(bps: number): string {
-  return `${formatBytes(bps)}/s`;
+export function formatRate(bytesPerSec: number): string {
+  return `${formatBytes(bytesPerSec)}/s`;
 }
 
-export function relSnapshotPath(sn: Snapshot): string {
-  const marker = `/backups/`;
-  const idx = sn.path.replace(/\\/g, '/').indexOf(marker);
-  if (idx >= 0) {
-    return sn.path.replace(/\\/g, '/').slice(idx + 1);
+export function formatExactTime(iso: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function formatRelativeTime(iso: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+  if (diffSec < 45) return '刚刚';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} 小时前`;
+  const diffDay = Math.floor(diffHr / 24);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  if (diffDay === 1) return `昨天 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (diffDay < 7) return `${diffDay} 天前`;
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function relSnapshotPath(s: Snapshot): string {
+  const kindDir = s.kind === 'full' ? '.AllBackup' : s.kind === 'app' ? '.AppBackup' : '';
+  return kindDir ? `backups/.devices/${s.deviceDir}/${kindDir}/${s.name}` : `backups/.devices/${s.deviceDir}/${s.name}`;
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below for HTTP LAN access
   }
-  return sn.path;
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }

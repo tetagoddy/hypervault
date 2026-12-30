@@ -64,6 +64,8 @@ type StatusView struct {
 	Record
 	KCPPort       int            `json:"kcpPort"`
 	SMBPort       int            `json:"smbPort"`
+	SMBInnerPort  int            `json:"smbInnerPort"`
+	SMBRunning    bool           `json:"smbRunning"`
 	Authenticated bool           `json:"authenticated"`
 	EngineRunning bool           `json:"engineRunning"`
 	UserIDMasked  string         `json:"userIdMasked,omitempty"`
@@ -187,6 +189,16 @@ func (m *Manager) AccountBackupDir(accountID string) (string, error) {
 	dir := filepath.Join(m.cfg.BackupDir, rt.rec.StorageDirName)
 	rt.mu.RUnlock()
 	return dir, nil
+}
+
+func (m *Manager) AccountRunBase(accountID string) (string, error) {
+	m.mu.RLock()
+	rt, ok := m.runtimes[accountID]
+	m.mu.RUnlock()
+	if !ok {
+		return "", errors.New("account not found")
+	}
+	return rt.smb.RunBase, nil
 }
 
 func (m *Manager) Create(label, displayName string) (StatusView, error) {
@@ -484,6 +496,8 @@ func (m *Manager) viewOf(rt *runtime) StatusView {
 		Record:        rt.rec,
 		KCPPort:       m.cfg.KCPPortBase + rt.rec.Slot,
 		SMBPort:       rt.smb.PublicPort,
+		SMBInnerPort:  rt.smb.InnerPort,
+		SMBRunning:    rt.smb.IsRunning(),
 		Authenticated: rt.authenticated,
 		EngineRunning: rt.engineRunning,
 		UserIDMasked:  rt.userIDMasked,

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"github.com/hypervault-nas/hypervault/internal/config"
 	"github.com/hypervault-nas/hypervault/internal/diag"
 	"github.com/hypervault-nas/hypervault/internal/fuseview"
+	"github.com/hypervault-nas/hypervault/internal/notify"
 	"github.com/hypervault-nas/hypervault/internal/retention"
 	"github.com/hypervault-nas/hypervault/internal/trash"
 	"github.com/hypervault-nas/hypervault/internal/webui"
@@ -29,13 +31,20 @@ type Server struct {
 	auth     *auth.Service
 	accounts *accounts.Manager
 	fuse     *fuseview.Manager
+	meta     *backup.MetaStore
 	staticFS fs.FS
 }
 
-func NewServer(cfg *config.Config, hub *diag.Hub, authSvc *auth.Service, acctMgr *accounts.Manager, fuseMgr *fuseview.Manager) (*Server, error) {
+func NewServer(cfg *config.Config, hub *diag.Hub, authSvc *auth.Service, acctMgr *accounts.Manager, fuseMgr *fuseview.Manager, metaStore *backup.MetaStore) (*Server, error) {
 	sub, err := webui.DistFS()
 	if err != nil {
 		return nil, err
+	}
+	if metaStore == nil {
+		metaStore, err = backup.NewMetaStore(cfg.DataDir)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &Server{
 		cfg:      cfg,
@@ -43,6 +52,7 @@ func NewServer(cfg *config.Config, hub *diag.Hub, authSvc *auth.Service, acctMgr
 		auth:     authSvc,
 		accounts: acctMgr,
 		fuse:     fuseMgr,
+		meta:     metaStore,
 		staticFS: sub,
 	}, nil
 }
@@ -101,9 +111,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/accounts/{id}/qr/cancel", s.requireAuth(s.handleCancelQR))
 
 	mux.HandleFunc("GET /api/v1/backups", s.requireAuth(s.handleListBackups))
+	mux.HandleFunc("PUT /api/v1/backups/meta", s.requireAuth(s.handleSetSnapshotMeta))
 	mux.HandleFunc("GET /api/v1/backups/descriptor", s.requireAuth(s.handleDescriptor))
 	mux.HandleFunc("POST /api/v1/backups/verify", s.requireAuth(s.handleVerify))
 	mux.HandleFunc("GET /api/v1/backups/files", s.requireAuth(s.handleListFiles))
+	mux.HandleFunc("GET /api/v1/backups/preview", s.requireAuth(s.handlePreviewFile))
 	mux.HandleFunc("GET /api/v1/backups/download", s.requireAuth(s.handleDownloadFile))
 	mux.HandleFunc("GET /api/v1/backups/zip", s.requireAuth(s.handleDownloadZIP))
 	mux.HandleFunc("POST /api/v1/backups/trash", s.requireAuth(s.handleTrashSnapshot))
@@ -124,10 +136,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/diagnostics/recent", s.requireAuth(s.handleRecentLogs))
 	mux.HandleFunc("GET /api/v1/diagnostics/stream", s.requireAuth(s.handleSSE))
 	mux.HandleFunc("GET /api/v1/diagnostics/export", s.requireAuth(s.handleExportLogs))
+	mux.HandleFunc("GET /api/v1/diagnostics/selftest", s.requireAuth(s.handleSelfTest))
 
 	mux.HandleFunc("GET /api/v1/settings", s.requireAuth(s.handleGetSettings))
 	mux.HandleFunc("PUT /api/v1/settings", s.requireAuth(s.handleUpdateSettings))
 	mux.HandleFunc("POST /api/v1/settings/password", s.requireAuth(s.handleSetPassword))
+	mux.HandleFunc("POST /api/v1/settings/webhook/test", s.requireAuth(s.handleTestWebhook))
 
 	// SPA fallback
 	fileServer := http.FileServer(http.FS(s.staticFS))
@@ -251,6 +265,9 @@ func (s *Server) allSnapshots() []backup.Snapshot {
 	if out == nil {
 		out = []backup.Snapshot{}
 	}
+	if s.meta != nil {
+		s.meta.Apply(out)
+	}
 	return out
 }
 
@@ -260,6 +277,16 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	var totalBytes int64
 	var rxRate, txRate uint64
 	var onlinePeers int
+
+	type acctStorageItem struct {
+		AccountID     string `json:"accountId"`
+		Label         string `json:"label"`
+		Bytes         int64  `json:"bytes"`
+		SnapshotCount int    `json:"snapshotCount"`
+	}
+	acctBytes := make(map[string]int64, len(accts))
+	acctCount := make(map[string]int, len(accts))
+
 	for _, a := range accts {
 		rxRate += a.SMBRxRate
 		txRate += a.SMBTxRate
@@ -267,9 +294,41 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	}
 	for _, sn := range snaps {
 		totalBytes += sn.TotalBytes
+		acctBytes[sn.AccountID] += sn.TotalBytes
+		acctCount[sn.AccountID]++
 	}
+	accountStorage := make([]acctStorageItem, 0, len(accts))
+	for _, a := range accts {
+		accountStorage = append(accountStorage, acctStorageItem{
+			AccountID:     a.ID,
+			Label:         a.Label,
+			Bytes:         acctBytes[a.ID],
+			SnapshotCount: acctCount[a.ID],
+		})
+	}
+
+	var trashCount int
+	var trashBytes int64
+	for _, a := range accts {
+		dir := filepath.Join(s.cfg.BackupDir, a.StorageDirName)
+		for _, it := range trash.List(a.ID, dir) {
+			trashCount++
+			trashBytes += it.SizeBytes
+		}
+	}
+
+	recentLimit := 5
+	if len(snaps) < recentLimit {
+		recentLimit = len(snaps)
+	}
+	recentSnaps := make([]backup.Snapshot, recentLimit)
+	copy(recentSnaps, snaps[:recentLimit])
+
+	st := s.cfg.GetSettings()
 	fuseAvail, fuseReason := s.fuse.Status()
 	diskTotal, diskFree := diskUsage(s.cfg.BackupDir)
+	lowSpaceAlert := st.LowSpaceWarnGB > 0 && diskTotal > 0 && diskFree < uint64(st.LowSpaceWarnGB)*1024*1024*1024
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":         config.Version,
 		"hostIp":          s.cfg.HostIP,
@@ -284,9 +343,15 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		"fuseAvailable":   fuseAvail,
 		"fuseReason":      fuseReason,
 		"activeRestores":  len(s.fuse.List()),
-		"displayName":     s.cfg.GetSettings().DisplayName,
+		"displayName":     st.DisplayName,
 		"kcpPortBase":     s.cfg.KCPPortBase,
 		"smbPortBase":     s.cfg.SMBPortBase,
+		"accountStorage":  accountStorage,
+		"recentSnapshots": recentSnaps,
+		"trashCount":      trashCount,
+		"trashBytes":      trashBytes,
+		"lowSpaceWarnGb":  st.LowSpaceWarnGB,
+		"lowSpaceAlert":   lowSpaceAlert,
 	})
 }
 
@@ -470,6 +535,93 @@ func (s *Server) handleDownloadZIP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) handleSetSnapshotMeta(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SnapshotID string `json:"snapshotId"`
+		Pinned     bool   `json:"pinned"`
+		Note       string `json:"note"`
+	}
+	if err := readJSON(r, &req); err != nil || strings.TrimSpace(req.SnapshotID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid snapshot metadata payload"})
+		return
+	}
+	meta, err := s.meta.Set(strings.TrimSpace(req.SnapshotID), req.Pinned, req.Note)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "meta": meta})
+}
+
+func (s *Server) handlePreviewFile(w http.ResponseWriter, r *http.Request) {
+	_, full, err := s.resolveSnapshotPath(r.URL.Query().Get("accountId"), r.URL.Query().Get("path"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	info, err := os.Stat(full)
+	if err != nil || info.IsDir() {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "file not found"})
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(full))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; sandbox")
+	w.Header().Set("Cache-Control", "private, max-age=60")
+
+	switch ext {
+	case ".jpg", ".jpeg":
+		if info.Size() > 25*1024*1024 {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "图片超过 25 MB 预览限制，请直接下载查看"})
+			return
+		}
+		w.Header().Set("Content-Type", "image/jpeg")
+		http.ServeFile(w, r, full)
+	case ".png":
+		if info.Size() > 25*1024*1024 {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "图片超过 25 MB 预览限制，请直接下载查看"})
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		http.ServeFile(w, r, full)
+	case ".webp":
+		if info.Size() > 25*1024*1024 {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "图片超过 25 MB 预览限制，请直接下载查看"})
+			return
+		}
+		w.Header().Set("Content-Type", "image/webp")
+		http.ServeFile(w, r, full)
+	case ".gif":
+		if info.Size() > 25*1024*1024 {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "图片超过 25 MB 预览限制，请直接下载查看"})
+			return
+		}
+		w.Header().Set("Content-Type", "image/gif")
+		http.ServeFile(w, r, full)
+	case ".xml", ".txt", ".json", ".log", ".md", ".ini", ".cfg", ".csv":
+		f, err := os.Open(full)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		defer f.Close()
+		const maxTextBytes = 512 * 1024
+		buf, err := io.ReadAll(io.LimitReader(f, maxTextBytes+1))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(buf) > maxTextBytes {
+			buf = buf[:maxTextBytes]
+			w.Header().Set("X-Preview-Truncated", "true")
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write(buf)
+	default:
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "该文件类型不支持在线预览，请下载后查看"})
+	}
+}
+
 func (s *Server) handleTrashSnapshot(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		AccountID    string `json:"accountId"`
@@ -486,9 +638,15 @@ func (s *Server) handleTrashSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if s.fuse.IsSourceActive(full) {
+	if err := s.fuse.IsSourceActive(full); err {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "snapshot is currently mounted for cross-device restore"})
 		return
+	}
+	for _, sn := range s.allSnapshots() {
+		if sn.Path == full && sn.Pinned {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "该快照已锁定保护，请先取消锁定后再移入回收站"})
+			return
+		}
 	}
 	item, err := trash.MoveToTrash(req.AccountID, acctDir, req.DeviceName, req.SnapshotName, full)
 	if err != nil {
@@ -714,29 +872,216 @@ func (s *Server) handleExportLogs(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(raw)
 }
 
+func (s *Server) handleSelfTest(w http.ResponseWriter, _ *http.Request) {
+	type checkItem struct {
+		ID     string `json:"id"`
+		Name   string `json:"name"`
+		Status string `json:"status"` // ok | warn | error
+		Detail string `json:"detail"`
+	}
+	checks := make([]checkItem, 0, 8)
+	overall := "ok"
+	raiseOverall := func(st string) {
+		if st == "error" || (st == "warn" && overall == "ok") {
+			overall = st
+		}
+	}
+
+	// 1. Host IP
+	if s.cfg.HostIP == "" || s.cfg.HostIP == "127.0.0.1" {
+		checks = append(checks, checkItem{
+			ID:     "host_ip",
+			Name:   "局域网监听地址",
+			Status: "warn",
+			Detail: fmt.Sprintf("当前 HOST_IP 为 %q，手机可能无法跨设备发现，建议在环境变量中指定 NAS 局域网 IP", s.cfg.HostIP),
+		})
+		raiseOverall("warn")
+	} else {
+		checks = append(checks, checkItem{
+			ID:     "host_ip",
+			Name:   "局域网监听地址",
+			Status: "ok",
+			Detail: fmt.Sprintf("%s（端口基址 KCP %d / SMB %d）", s.cfg.HostIP, s.cfg.KCPPortBase, s.cfg.SMBPortBase),
+		})
+	}
+
+	// 2. Backup dir writable probe
+	probe := filepath.Join(s.cfg.BackupDir, ".hv-selftest-probe")
+	if err := os.WriteFile(probe, []byte("ok"), 0o600); err != nil {
+		checks = append(checks, checkItem{
+			ID:     "backup_dir",
+			Name:   "备份存储目录可写性",
+			Status: "error",
+			Detail: fmt.Sprintf("无法写入 %s：%v", s.cfg.BackupDir, err),
+		})
+		raiseOverall("error")
+	} else {
+		_ = os.Remove(probe)
+		checks = append(checks, checkItem{
+			ID:     "backup_dir",
+			Name:   "备份存储目录可写性",
+			Status: "ok",
+			Detail: fmt.Sprintf("%s 读写正常", s.cfg.BackupDir),
+		})
+	}
+
+	// 3. /run/hypervault ACL & msg.sock 0700 check
+	accts := s.accounts.List()
+	aclStatus := "ok"
+	aclDetail := fmt.Sprintf("运行目录 %s 隔离正常", s.cfg.RunDir)
+	for _, a := range accts {
+		runBase, err := s.accounts.AccountRunBase(a.ID)
+		if err != nil {
+			continue
+		}
+		sockDir := filepath.Join(runBase, "lock", "msg.sock")
+		fi, err := os.Stat(sockDir)
+		if err != nil {
+			aclStatus = "warn"
+			aclDetail = fmt.Sprintf("%s 尚未初始化 msg.sock：%v", a.Label, err)
+			break
+		}
+		if fi.Mode().Perm() != 0o700 {
+			aclStatus = "error"
+			aclDetail = fmt.Sprintf("%s 的 msg.sock 权限为 %#o（应为 0700）", a.Label, fi.Mode().Perm())
+			break
+		}
+	}
+	checks = append(checks, checkItem{
+		ID:     "run_dir_acl",
+		Name:   "SMB 运行目录权限隔离",
+		Status: aclStatus,
+		Detail: aclDetail,
+	})
+	raiseOverall(aclStatus)
+
+	// 4. FUSE availability
+	fuseAvail, fuseReason := s.fuse.Status()
+	if fuseAvail {
+		checks = append(checks, checkItem{
+			ID:     "fuse",
+			Name:   "跨设备还原（FUSE）",
+			Status: "ok",
+			Detail: "/dev/fuse 可用，支持跨机型只读还原挂载",
+		})
+	} else {
+		checks = append(checks, checkItem{
+			ID:     "fuse",
+			Name:   "跨设备还原（FUSE）",
+			Status: "warn",
+			Detail: fmt.Sprintf("未启用 FUSE（%s），整机备份、文件浏览与校验不受影响", fuseReason),
+		})
+		raiseOverall("warn")
+	}
+
+	// 5. Disk space check
+	st := s.cfg.GetSettings()
+	diskTotal, diskFree := diskUsage(s.cfg.BackupDir)
+	if diskTotal == 0 {
+		checks = append(checks, checkItem{
+			ID:     "disk_space",
+			Name:   "磁盘剩余空间",
+			Status: "warn",
+			Detail: "暂未获取到存储卷容量信息",
+		})
+		raiseOverall("warn")
+	} else {
+		freeGB := float64(diskFree) / (1024 * 1024 * 1024)
+		if st.LowSpaceWarnGB > 0 && diskFree < uint64(st.LowSpaceWarnGB)*1024*1024*1024 {
+			checks = append(checks, checkItem{
+				ID:     "disk_space",
+				Name:   "磁盘剩余空间",
+				Status: "warn",
+				Detail: fmt.Sprintf("剩余 %.1f GB，已低于告警阈值 %d GB", freeGB, st.LowSpaceWarnGB),
+			})
+			raiseOverall("warn")
+		} else {
+			checks = append(checks, checkItem{
+				ID:     "disk_space",
+				Name:   "磁盘剩余空间",
+				Status: "ok",
+				Detail: fmt.Sprintf("剩余 %.1f GB 可用", freeGB),
+			})
+		}
+	}
+
+	// 6. Account runtimes & SMB TCP loopback check
+	if len(accts) == 0 {
+		checks = append(checks, checkItem{
+			ID:     "accounts",
+			Name:   "账号与端口状态",
+			Status: "warn",
+			Detail: "尚未添加小米账号，请先在「账号管理」创建一个账号槽位",
+		})
+		raiseOverall("warn")
+	} else {
+		badAccts := make([]string, 0)
+		for _, a := range accts {
+			conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", a.SMBPort), 300*time.Millisecond)
+			tcpOK := err == nil
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if !a.EngineRunning || !a.SMBRunning || !tcpOK {
+				badAccts = append(badAccts, fmt.Sprintf("%s(引擎:%v/SMB:%v/端口:%v)", a.Label, a.EngineRunning, a.SMBRunning, tcpOK))
+			}
+		}
+		if len(badAccts) > 0 {
+			checks = append(checks, checkItem{
+				ID:     "accounts",
+				Name:   "账号与端口状态",
+				Status: "error",
+				Detail: "部分账号运行异常：" + strings.Join(badAccts, "；"),
+			})
+			raiseOverall("error")
+		} else {
+			checks = append(checks, checkItem{
+				ID:     "accounts",
+				Name:   "账号与端口状态",
+				Status: "ok",
+				Detail: fmt.Sprintf("%d 个账号的协议引擎与 SMB 服务均运行正常", len(accts)),
+			})
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"checkedAt": time.Now().UTC().Format(time.RFC3339),
+		"overall":   overall,
+		"checks":    checks,
+	})
+}
+
 func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	st := s.cfg.GetSettings()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"displayName":  st.DisplayName,
-		"webUser":      st.WebUser,
-		"authRequired": s.isAuthActive(),
-		"allowCidrs":   st.AllowCIDRs,
-		"dataDir":      s.cfg.DataDir,
-		"backupDir":    s.cfg.BackupDir,
-		"runDir":       s.cfg.RunDir,
-		"hostIp":       s.cfg.HostIP,
-		"kcpPortBase":  s.cfg.KCPPortBase,
-		"smbPortBase":  s.cfg.SMBPortBase,
+		"displayName":    st.DisplayName,
+		"webUser":        st.WebUser,
+		"authRequired":   s.isAuthActive(),
+		"allowCidrs":     st.AllowCIDRs,
+		"lowSpaceWarnGb": st.LowSpaceWarnGB,
+		"webhook":        st.Webhook,
+		"dataDir":        s.cfg.DataDir,
+		"backupDir":      s.cfg.BackupDir,
+		"runDir":         s.cfg.RunDir,
+		"hostIp":         s.cfg.HostIP,
+		"kcpPortBase":    s.cfg.KCPPortBase,
+		"smbPortBase":    s.cfg.SMBPortBase,
 	})
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		DisplayName string   `json:"displayName"`
-		AllowCIDRs  []string `json:"allowCidrs"`
+		DisplayName    string                `json:"displayName"`
+		AllowCIDRs     []string              `json:"allowCidrs"`
+		LowSpaceWarnGB *int                  `json:"lowSpaceWarnGb"`
+		Webhook        *config.WebhookConfig `json:"webhook"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	if req.LowSpaceWarnGB != nil && *req.LowSpaceWarnGB < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "lowSpaceWarnGb must be >= 0"})
 		return
 	}
 	if err := s.cfg.UpdateSettings(func(st *config.Settings) {
@@ -746,10 +1091,55 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		if len(req.AllowCIDRs) > 0 {
 			st.AllowCIDRs = req.AllowCIDRs
 		}
+		if req.LowSpaceWarnGB != nil {
+			st.LowSpaceWarnGB = *req.LowSpaceWarnGB
+		}
+		if req.Webhook != nil {
+			wh := *req.Webhook
+			wh.URL = strings.TrimSpace(wh.URL)
+			if wh.Preset == "" {
+				wh.Preset = "generic"
+			}
+			st.Webhook = wh
+		}
 	}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL    string `json:"url"`
+		Preset string `json:"preset"`
+	}
+	_ = readJSON(r, &req)
+	wh := s.cfg.GetSettings().Webhook
+	if strings.TrimSpace(req.URL) != "" {
+		wh.URL = strings.TrimSpace(req.URL)
+	}
+	if strings.TrimSpace(req.Preset) != "" {
+		wh.Preset = strings.TrimSpace(req.Preset)
+	}
+	err := notify.Send(wh, notify.Event{
+		Type:      "test",
+		Title:     "测试通知",
+		Message:   fmt.Sprintf("来自 %s（%s）的测试消息，通知通道连接正常。", s.cfg.GetSettings().DisplayName, s.cfg.HostIP),
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		s.diag.Warn("notify", "", "Webhook test failed", map[string]any{
+			"target": notify.RedactURL(wh.URL),
+			"error":  err.Error(),
+		})
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	s.diag.Info("notify", "", "Webhook test succeeded", map[string]any{
+		"target": notify.RedactURL(wh.URL),
+		"preset": wh.Preset,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

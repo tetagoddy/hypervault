@@ -37,6 +37,7 @@ type Instance struct {
 
 	rxBytes atomic.Uint64
 	txBytes atomic.Uint64
+	running atomic.Bool
 
 	mu       sync.Mutex
 	cmd      *exec.Cmd
@@ -255,9 +256,11 @@ func (in *Instance) superviseSMBD() {
 		in.mu.Lock()
 		in.cmd = cmd
 		in.mu.Unlock()
+		in.running.Store(true)
 		backoff = time.Second
 
 		err := cmd.Wait()
+		in.running.Store(false)
 		select {
 		case <-in.stopCh:
 			return
@@ -341,7 +344,12 @@ func (in *Instance) Bytes() (rx uint64, tx uint64) {
 	return in.rxBytes.Load(), in.txBytes.Load()
 }
 
+func (in *Instance) IsRunning() bool {
+	return in.running.Load()
+}
+
 func (in *Instance) Stop() {
+	in.running.Store(false)
 	in.mu.Lock()
 	if in.stopped {
 		in.mu.Unlock()

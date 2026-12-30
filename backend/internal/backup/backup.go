@@ -55,6 +55,8 @@ type Snapshot struct {
 	TotalBytes    int64  `json:"totalBytes"`
 	FileCount     int    `json:"fileCount"`
 	ModTime       string `json:"modTime"`
+	Pinned        bool   `json:"pinned"`
+	Note          string `json:"note,omitempty"`
 }
 
 // VerifyItemResult reports verification status of one declared file (single or chunked).

@@ -24,3 +24,15 @@ func TestEvaluateProtectsInProgressAndRestoreSources(t *testing.T) {
 		t.Fatalf("expected only /s1 pruned, got %+v", cands)
 	}
 }
+
+func TestEvaluateProtectsPinnedSnapshots(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	snaps := []backup.Snapshot{
+		{AccountID: "a1", DeviceDir: "Phone--1", Kind: "full", Name: "s2", Path: "/s2", Status: "complete", TotalBytes: 100, ModTime: now.Add(-1 * 24 * time.Hour).Format(time.RFC3339)},
+		{AccountID: "a1", DeviceDir: "Phone--1", Kind: "full", Name: "s1-pinned", Path: "/s1-pinned", Status: "complete", Pinned: true, TotalBytes: 100, ModTime: now.Add(-60 * 24 * time.Hour).Format(time.RFC3339)},
+	}
+	cands := Evaluate(snaps, config.RetentionPolicy{KeepCount: 1, MaxAgeDays: 7}, now, nil)
+	if len(cands) != 0 {
+		t.Fatalf("expected pinned snapshot never pruned, got %+v", cands)
+	}
+}

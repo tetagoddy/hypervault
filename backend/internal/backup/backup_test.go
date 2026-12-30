@@ -89,3 +89,36 @@ func TestStreamZIPAndPathTraversalGuard(t *testing.T) {
 		t.Fatalf("unexpected zip contents: %+v", zr.File)
 	}
 }
+
+func TestMetaStorePersistenceAndApply(t *testing.T) {
+	dataDir := t.TempDir()
+	ms, err := NewMetaStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ms.Set("acct-1/Dev--1/.AllBackup/snap1", true, "换机前备份"); err != nil {
+		t.Fatal(err)
+	}
+	ms2, err := NewMetaStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snaps := []Snapshot{
+		{ID: "acct-1/Dev--1/.AllBackup/snap1"},
+		{ID: "acct-1/Dev--1/.AllBackup/snap2"},
+	}
+	ms2.Apply(snaps)
+	if !snaps[0].Pinned || snaps[0].Note != "换机前备份" {
+		t.Fatalf("expected pinned+note applied, got %+v", snaps[0])
+	}
+	if snaps[1].Pinned || snaps[1].Note != "" {
+		t.Fatalf("expected unpinned snap2, got %+v", snaps[1])
+	}
+	// Clearing pin and note prunes entry cleanly
+	if _, err := ms2.Set("acct-1/Dev--1/.AllBackup/snap1", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if ms2.IsPinned("acct-1/Dev--1/.AllBackup/snap1") {
+		t.Fatal("expected snap1 unpinned")
+	}
+}

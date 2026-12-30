@@ -17,6 +17,7 @@ import (
 	"github.com/hypervault-nas/hypervault/internal/config"
 	"github.com/hypervault-nas/hypervault/internal/diag"
 	"github.com/hypervault-nas/hypervault/internal/fuseview"
+	"github.com/hypervault-nas/hypervault/internal/notify"
 	"github.com/hypervault-nas/hypervault/internal/retention"
 )
 
@@ -46,22 +47,94 @@ func main() {
 		hub.Warn("fuse", "", "FUSE unavailable, running in degraded mode", map[string]any{"reason": reason})
 	}
 
+	metaStore, err := backup.NewMetaStore(cfg.DataDir)
+	if err != nil {
+		log.Fatalf("hypervault meta store error: %v", err)
+	}
+
 	acctMgr := accounts.NewManager(cfg, hub)
 	if err := acctMgr.LoadAndStart(); err != nil {
 		hub.Error("accounts", "", "Account loader failed", map[string]any{"error": err.Error()})
 	}
 
-	// Background retention scheduler
+	collectSnapshots := func() []backup.Snapshot {
+		var snaps []backup.Snapshot
+		for _, acct := range acctMgr.List() {
+			if dir, err := acctMgr.AccountBackupDir(acct.ID); err == nil {
+				snaps = append(snaps, backup.ScanAccount(acct.ID, dir)...)
+			}
+		}
+		metaStore.Apply(snaps)
+		return snaps
+	}
+
+	// Establish initial baseline of completed snapshots to avoid startup false alerts.
+	knownComplete := make(map[string]bool)
+	for _, sn := range collectSnapshots() {
+		if sn.Status == "complete" {
+			knownComplete[sn.ID] = true
+		}
+	}
+
+	// Background retention & event notification scheduler
 	stopSched := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
+		var lastLowSpaceAlert time.Time
 		for {
 			select {
 			case <-stopSched:
 				return
 			case now := <-ticker.C:
 				st := cfg.GetSettings()
+				snaps := collectSnapshots()
+
+				if st.Webhook.Enabled && st.Webhook.OnBackupDone {
+					for _, sn := range snaps {
+						if sn.Status == "complete" && !knownComplete[sn.ID] {
+							knownComplete[sn.ID] = true
+							go func(s backup.Snapshot, wh config.WebhookConfig) {
+								if err := notify.Send(wh, notify.Event{
+									Type:      "backup_complete",
+									Title:     "备份完成",
+									Message:   fmt.Sprintf("%s 的备份快照 %s 已完成（%d 个文件）。", s.DeviceName, s.Name, s.FileCount),
+									AccountID: s.AccountID,
+									Device:    s.DeviceName,
+									Timestamp: time.Now().UTC().Format(time.RFC3339),
+								}); err != nil {
+									hub.Warn("notify", s.AccountID, "Backup completion webhook failed", map[string]any{"error": err.Error()})
+								}
+							}(sn, st.Webhook)
+						}
+					}
+				} else {
+					for _, sn := range snaps {
+						if sn.Status == "complete" {
+							knownComplete[sn.ID] = true
+						}
+					}
+				}
+
+				if st.Webhook.Enabled && st.Webhook.OnLowSpace && st.LowSpaceWarnGB > 0 {
+					if total, free := api.DiskUsageBytes(cfg.BackupDir); total > 0 && free < uint64(st.LowSpaceWarnGB)*1024*1024*1024 {
+						if lastLowSpaceAlert.IsZero() || now.Sub(lastLowSpaceAlert) > 24*time.Hour {
+							lastLowSpaceAlert = now
+							freeGB := float64(free) / (1024 * 1024 * 1024)
+							go func(wh config.WebhookConfig, fg float64, thr int) {
+								if err := notify.Send(wh, notify.Event{
+									Type:      "low_space",
+									Title:     "备份空间不足提醒",
+									Message:   fmt.Sprintf("存储目录当前仅剩 %.1f GB 可用，已低于设定阈值 %d GB。", fg, thr),
+									Timestamp: time.Now().UTC().Format(time.RFC3339),
+								}); err != nil {
+									hub.Warn("notify", "", "Low-space webhook failed", map[string]any{"error": err.Error()})
+								}
+							}(st.Webhook, freeGB, st.LowSpaceWarnGB)
+						}
+					}
+				}
+
 				if !st.Retention.Enabled || st.Retention.ScheduleTime == "" {
 					continue
 				}
@@ -70,23 +143,27 @@ func main() {
 				if st.LastScheduled == today || hhmm != st.Retention.ScheduleTime {
 					continue
 				}
-				var snaps []backup.Snapshot
-				for _, acct := range acctMgr.List() {
-					if dir, err := acctMgr.AccountBackupDir(acct.ID); err == nil {
-						snaps = append(snaps, backup.ScanAccount(acct.ID, dir)...)
-					}
-				}
 				res := retention.Execute(snaps, st.Retention, false, acctMgr.AccountBackupDir, fuseMgr.IsSourceActive)
 				_ = cfg.UpdateSettings(func(s *config.Settings) { s.LastScheduled = today })
 				hub.Info("retention", "", "Scheduled retention sweep finished", map[string]any{
 					"candidates": len(res.Candidates),
 					"freedBytes": res.FreedBytes,
 				})
+				if st.Webhook.Enabled && st.Webhook.OnRetentionRun && len(res.Candidates) > 0 {
+					go func(wh config.WebhookConfig, cnt int, freed int64) {
+						_ = notify.Send(wh, notify.Event{
+							Type:      "retention_run",
+							Title:     "定时保留清理完成",
+							Message:   fmt.Sprintf("已清理 %d 个过期备份快照，释放空间 %.2f GB。", cnt, float64(freed)/(1024*1024*1024)),
+							Timestamp: time.Now().UTC().Format(time.RFC3339),
+						})
+					}(st.Webhook, len(res.Candidates), res.FreedBytes)
+				}
 			}
 		}
 	}()
 
-	srv, err := api.NewServer(cfg, hub, authSvc, acctMgr, fuseMgr)
+	srv, err := api.NewServer(cfg, hub, authSvc, acctMgr, fuseMgr, metaStore)
 	if err != nil {
 		log.Fatalf("hypervault api init error: %v", err)
 	}

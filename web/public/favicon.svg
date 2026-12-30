@@ -1,19 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <defs>
-    <linearGradient id="hvGrad" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38BDF8" />
-      <stop offset="55%" stop-color="#6366F1" />
-      <stop offset="100%" stop-color="#0EA5E9" />
-    </linearGradient>
-    <linearGradient id="hvCore" x1="20" y1="18" x2="44" y2="46" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96" />
-      <stop offset="100%" stop-color="#DBEAFE" stop-opacity="0.9" />
-    </linearGradient>
-  </defs>
-  <path d="M32 4L54 13.5V31.5C54 45.2 44.6 55.9 32 60C19.4 55.9 10 45.2 10 31.5V13.5L32 4Z" fill="url(#hvGrad)" />
-  <path d="M32 9.5L49 16.9V31.2C49 41.8 41.7 50.4 32 54.1C22.3 50.4 15 41.8 15 31.2V16.9L32 9.5Z" fill="#0F172A" fill-opacity="0.22" />
-  <rect x="22" y="21" width="20" height="22" rx="5" fill="url(#hvCore)" />
-  <circle cx="32" cy="30" r="4.2" fill="#4F46E5" />
-  <path d="M30.2 33.4L29.2 38.5H34.8L33.8 33.4H30.2Z" fill="#4F46E5" />
-  <path d="M20 26L17 24.5M44 26L47 24.5M20 38L17 39.5M44 38L47 39.5" stroke="#E0F2FE" stroke-width="2" stroke-linecap="round" />
+  <rect x="6" y="6" width="52" height="52" rx="14" fill="#0F766E" />
+  <rect x="16" y="18" width="32" height="11" rx="3" fill="#F0FDFA" />
+  <rect x="16" y="34" width="32" height="12" rx="3" fill="#CCFBF1" />
+  <circle cx="22.5" cy="23.5" r="2" fill="#0F766E" />
+  <circle cx="22.5" cy="40" r="2" fill="#0F766E" />
 </svg>

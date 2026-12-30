@@ -41,7 +41,7 @@ func Evaluate(
 	// Group full & app snapshots by (accountId, deviceDir, kind)
 	groups := make(map[string][]backup.Snapshot)
 	for _, s := range snapshots {
-		if s.Kind == "album" || s.Status == "in_progress" {
+		if s.Kind == "album" || s.Status == "in_progress" || s.Pinned {
 			continue
 		}
 		if isProtected != nil && isProtected(s.Path) {
