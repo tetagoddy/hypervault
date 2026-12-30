@@ -77,7 +77,7 @@ from .framing import (
     parse_networking_envelope,
     unpack_logical_payload,
 )
-from .kcp import KCP_CONV, KcpSession
+from .kcp import CMD_ACK, CMD_PUSH, CMD_WASK, CMD_WINS, KCP_CONV, KCP_HEADER, KcpSession
 from .storage_adapter import StorageAdapter
 
 
@@ -107,6 +107,7 @@ class PeerState:
     metadata: PeerMetadata = field(default_factory=PeerMetadata)
     last_seen: float = field(default_factory=time.time)
     authenticated: bool = False
+    kcp_conv_adopted: bool = False
 
 
 class HyperVaultUdpServer:
@@ -145,6 +146,7 @@ class HyperVaultUdpServer:
         self._deferred_events: List[Tuple[str, dict]] = []
         self._rpc_out_lock = threading.Lock()
         self._pending_rpc_out: List[Tuple[Tuple[str, int], int, bytes]] = []
+        self._last_drop_log: Dict[str, float] = {}
         self._started_ms = int(time.monotonic() * 1000)
 
     def _emit(self, event: str, data: dict) -> None:
@@ -211,6 +213,8 @@ class HyperVaultUdpServer:
         with self._lock:
             out = []
             for p in self._peers.values():
+                if not p.authenticated and p.peer_conn_id == 0:
+                    continue
                 out.append(
                     {
                         "ip": p.addr[0],
@@ -590,12 +594,50 @@ class HyperVaultUdpServer:
             self._defer_depth += 1
             try:
                 peer = self._peers.get(addr)
+                now_ts = time.time()
                 if peer is None:
+                    stale_same_ip = [
+                        a
+                        for a, p in self._peers.items()
+                        if a[0] == addr[0] and not p.authenticated and p.peer_conn_id == 0
+                    ]
+                    for old_a in stale_same_ip:
+                        self._peers.pop(old_a, None)
                     peer = PeerState(addr=addr)
                     self._peers[addr] = peer
                     self._emit("peer_started", {"ip": addr[0], "port": addr[1]})
-                peer.last_seen = time.time()
+                peer.last_seen = now_ts
+                if not peer.kcp_conv_adopted and len(data) >= KCP_HEADER.size:
+                    conv, cmd, _frg, _wnd, _ts, sn, _una, length = KCP_HEADER.unpack_from(data, 0)
+                    if cmd in (CMD_PUSH, CMD_ACK, CMD_WASK, CMD_WINS) and KCP_HEADER.size + length <= len(data):
+                        peer.kcp_conv_adopted = True
+                        if conv != peer.kcp.conv:
+                            peer.kcp.conv = conv
+                            self._emit(
+                                "kcp_conv_adopted",
+                                {"ip": addr[0], "conv": f"0x{conv:08x}", "cmd": cmd, "sn": sn, "len": length},
+                            )
+                        if cmd == CMD_PUSH and peer.kcp.rcv_nxt == 0 and sn != 0:
+                            self._emit(
+                                "kcp_nonzero_initial_sn",
+                                {"ip": addr[0], "sn": sn, "conv": f"0x{conv:08x}"},
+                            )
+                ack_before = len(peer.kcp._acklist)
                 msgs = peer.kcp.input(data)
+                ack_after = len(peer.kcp._acklist)
+                if not msgs and ack_after == ack_before and not peer.authenticated:
+                    prev_drop = self._last_drop_log.get(addr[0], 0.0)
+                    if now_ts - prev_drop >= 10.0:
+                        self._last_drop_log[addr[0]] = now_ts
+                        self._emit(
+                            "udp_datagram_ignored",
+                            {
+                                "ip": addr[0],
+                                "port": addr[1],
+                                "len": len(data),
+                                "headHex": data[:48].hex(),
+                            },
+                        )
                 for msg in msgs:
                     try:
                         frames = peer.decoder.feed(msg)
@@ -650,7 +692,11 @@ class HyperVaultUdpServer:
                             self._send_user_payload(peer, ls, out)
                 if now_wall - last_prune >= 5.0:
                     last_prune = now_wall
-                    stale = [a for a, p in self._peers.items() if now_wall - p.last_seen > 90.0]
+                    stale = [
+                        a
+                        for a, p in self._peers.items()
+                        if now_wall - p.last_seen > (90.0 if (p.authenticated or p.peer_conn_id != 0) else 15.0)
+                    ]
                     for a in stale:
                         p = self._peers.pop(a)
                         for ls in p.logical.values():

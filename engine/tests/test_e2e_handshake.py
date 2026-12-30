@@ -447,3 +447,68 @@ def test_engine_controller_udp_no_deadlock_and_live_rename(tmp_path, monkeypatch
     finally:
         sock.close()
         ctrl._stop_network()
+
+
+def test_udp_server_adopts_dynamic_kcp_conv_and_hides_unsynced_peers(tmp_path) -> None:
+    """Server must adopt a valid non-default KCP conv on first packet and hide unsynced probes."""
+    from cryptography import x509
+
+    uid = "100008888"
+    ca_cert, ca_key = _make_shared_ca()
+    ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM)
+    nas_digest = b"\x33" * 32
+    nas_der, nas_key = make_leaf_with_ca(ca_cert, ca_key, uid, nas_digest, 20)
+    ident = DeviceIdentity(
+        root=tmp_path / "id_conv",
+        device_digest=nas_digest,
+        uni_did="uni-nas-conv",
+        private_key=nas_key,
+        cert2_pem=ca_pem,
+        cert3_pem=x509.load_der_x509_certificate(nas_der).public_bytes(serialization.Encoding.PEM),
+    )
+    storage = StorageAdapter(account_root=tmp_path / "bk_conv", smb_user="hv", smb_password="pw", smb_port=1446)
+    events = []
+    server = HyperVaultUdpServer(
+        host_ip="127.0.0.1",
+        kcp_port=0,
+        user_id=uid,
+        identity=ident,
+        display_name="HV-Conv",
+        storage=storage,
+        on_event=lambda ev, data: events.append((ev, data)),
+    )
+    server.start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setblocking(False)
+    try:
+        addr = ("127.0.0.1", server.kcp_port)
+        # Send garbage probe -> ignored, logged, and hidden from peer_summaries()
+        sock.sendto(b"\xde\xad\xbe\xef" * 4, addr)
+        time.sleep(0.05)
+        assert server.peer_summaries() == []
+        assert any(ev == "udp_datagram_ignored" for ev, _ in events)
+
+        # Send valid PHYS_SYNC_REQ with non-default conv=0x00000001
+        alt_conv = 0x00000001
+        kcp = KcpSession(conv=alt_conv)
+        dec = MeshDecoder()
+        sync_req = MiConnectFrame(
+            version=0,
+            physical=PhysConnFrame(
+                connection_id=55,
+                frame_type=PHYS_SYNC_REQ,
+                sync_request=SyncRequest(
+                    timestamp_ms=int(time.time() * 1000),
+                    device=DeviceInfo(device_id=b"\x44" * 32, name="Mi17", os_version="OS4.0"),
+                    peer_connection_id=55,
+                ),
+            ),
+        )
+        frames = _exchange(sock, kcp, dec, addr, encode_mesh(DATA_TYPE_CONTROL, sync_req.encode()))
+        mc = MiConnectFrame.decode(frames[0].payload)
+        assert mc.physical is not None and mc.physical.frame_type == PHYS_SYNC_RESP
+        assert any(ev == "kcp_conv_adopted" and d.get("conv") == "0x00000001" for ev, d in events)
+        assert len(server.peer_summaries()) == 1
+    finally:
+        sock.close()
+        server.stop()

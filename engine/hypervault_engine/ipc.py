@@ -106,7 +106,6 @@ class EngineController:
     def _on_udp_event(self, event: str, data: Optional[dict] = None) -> None:
         self.emit(event, data)
         if event in (
-            "peer_started",
             "peer_synced",
             "account_pair_complete",
             "networking_sync_replied",
