@@ -341,8 +341,9 @@ Bytes 9-15: 0x00 * 7
 2. Run KCP (`conv=0x12345678`) with the peer IP.
 3. TLV header: `BE16(node_type) || BE16(tag) || BE32(length)`.
 4. **Bootstrap Negotiation (plaintext)**:
-   - `CLIENT_INFO`: root `(0x101, 0xffff)` → `BE16(0)` + group `(0x100, 0)` → `(3, 0, BE32(server_channel_id))`, `(3, 1, BE32(version=1))`, `(3, 2, BE32(mtu))`.
-   - `SERVER_INFO`: root `(0x101, 0xffff)` → `BE16(1)` + group `(0x100, 1)` → `(3, 0, BE32(server_channel_id))`, `(3, 1, BE32(mtu=0))`. Setting `mtu=0` disables fragment mode.
+   - Both negotiation messages use outer `BE16(0)` and group `(0x100, 0)` (avoiding collision with `NPacket` data frames, which use outer `BE16(1)` / `BE16(5)`):
+   - `CLIENT_INFO` (3 fields): root `(0x101, 0xffff)` → `BE16(0)` + group `(0x100, 0)` → `(3, 0, BE32(server_channel_id))`, `(3, 1, BE32(version=1))`, `(3, 2, BE32(mtu))`.
+   - `SERVER_INFO` (2 fields): root `(0x101, 0xffff)` → `BE16(0)` + group `(0x100, 0)` → `(3, 0, BE32(server_channel_id))`, `(3, 1, BE32(mtu=0))`. Setting `mtu=0` disables fragment mode.
 5. **Encrypted Data Packet (post-negotiation)**:
    ```
    b"\x81\x04" || BE16(total_len) || nonce(12B) || AES-256-GCM(trans_key, nonce, aad="", npacket)

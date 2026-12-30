@@ -52,6 +52,8 @@ def test_data_socket_negotiation_and_encrypted_stream():
     assert srv.state == "ESTABLISHED"
     assert pkts == []
     assert len(out) == 1
+    # Must use outer kind=0 and group (0x100, 0) so it does not collide with NPacket (kind=1).
+    assert out[0].hex() == "0101ffff0000002200000100000000000018000300000000000400000065000300010000000400000000"
     srv_info = decode_negotiation(out[0])
     assert srv_info.kind == 1 and srv_info.channel_id == 101 and srv_info.mtu == 0
 

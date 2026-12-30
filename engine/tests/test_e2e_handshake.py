@@ -271,6 +271,7 @@ def test_full_hyperos4_loopback_handshake_and_dfs_rpc(tmp_path):
                 except BlockingIOError:
                     time.sleep(0.005)
             assert neg_msg is not None
+            assert neg_msg[8:14] == b"\x00\x00\x01\x00\x00\x00"
             srv_info = decode_negotiation(neg_msg)
             assert srv_info.kind == 1 and srv_info.mtu == 0
 

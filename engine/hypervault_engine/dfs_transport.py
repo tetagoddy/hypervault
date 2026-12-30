@@ -268,7 +268,10 @@ def encode_server_info(server_channel_id: int, *, mtu: int = 0) -> bytes:
         raise DfsTransportError("invalid_channel_id")
     if not 0 <= mtu <= MAX_MTU:
         raise DfsTransportError("invalid_mtu")
-    return _encode_negotiation(1, (server_channel_id, mtu))
+    # HyperOS 4.0 negotiation uses outer kind=0 and group (0x100, 0) for both
+    # CLIENT_INFO (3 fields) and SERVER_INFO (2 fields), avoiding collision with
+    # NPacket data frames (outer kind=1).
+    return _encode_negotiation(0, (server_channel_id, mtu))
 
 
 @dataclass(frozen=True)
@@ -284,10 +287,10 @@ def decode_negotiation(data: bytes) -> Negotiation:
     if (node_type, tag) != (0x101, 0xFFFF) or end != len(data) or len(body) < 2:
         raise DfsTransportError("invalid_negotiation_root")
     kind = struct.unpack_from(">H", body, 0)[0]
-    if kind not in (0, 1):
+    if kind != 0:
         raise DfsTransportError("unsupported_negotiation_kind")
     gtype, gtag, children, gend = read_tlv(body, 2)
-    if (gtype, gtag) != (0x100, kind) or gend != len(body):
+    if (gtype, gtag) != (0x100, 0) or gend != len(body):
         raise DfsTransportError("invalid_negotiation_group")
     values = {}
     off = 0
@@ -296,15 +299,13 @@ def decode_negotiation(data: bytes) -> Negotiation:
         if ctype != 3 or len(val) != 4 or ctag in values:
             raise DfsTransportError("invalid_negotiation_field")
         values[ctag] = struct.unpack(">I", val)[0]
-    if kind == 0:
-        if set(values) != {0, 1, 2}:
-            raise DfsTransportError("missing_negotiation_field")
+    if set(values) == {0, 1, 2}:
         if values[1] != 1:
             raise DfsTransportError("unsupported_negotiation_version")
         return Negotiation(kind=0, channel_id=values[0], mtu=values[2], version=values[1])
-    if set(values) != {0, 1}:
-        raise DfsTransportError("missing_negotiation_field")
-    return Negotiation(kind=1, channel_id=values[0], mtu=values[1])
+    if set(values) == {0, 1}:
+        return Negotiation(kind=1, channel_id=values[0], mtu=values[1])
+    raise DfsTransportError("missing_negotiation_field")
 
 
 def encrypt_data_packet(trans_key: bytes, plaintext: bytes, *, nonce: Optional[bytes] = None) -> bytes:
