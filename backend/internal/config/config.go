@@ -10,7 +10,7 @@ import (
 	"sync"
 )
 
-const Version = "0.3.9"
+const Version = "0.3.10"
 
 // WebhookConfig defines optional HTTP notification delivery.
 type WebhookConfig struct {

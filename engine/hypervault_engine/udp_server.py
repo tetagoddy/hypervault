@@ -43,6 +43,8 @@ from .framing import (
     DATA_TYPE_CONTROL,
     DATA_TYPE_ENCRYPTED_PAYLOAD,
     DATA_TYPE_FLAGGED_PAYLOAD,
+    DATA_TYPE_LOGICAL,
+    DATA_TYPE_PHYSICAL,
     ENCRYPTED_CONTROL_TYPES,
     LOGI_AUTH_HANDSHAKE,
     LOGI_DISCONNECT,
@@ -268,8 +270,10 @@ class HyperVaultUdpServer:
             self._sock = None
         self._emit("listener_stopped", {"kcpPort": self.kcp_port})
 
-    def _send_frame(self, peer: PeerState, frame: MiConnectFrame) -> None:
-        peer.kcp.send(encode_mesh(DATA_TYPE_CONTROL, frame.encode()))
+    def _send_frame(self, peer: PeerState, frame: MiConnectFrame, *, data_type: Optional[int] = None) -> None:
+        if data_type is None:
+            data_type = DATA_TYPE_PHYSICAL if (frame.physical is not None and not frame.logical) else DATA_TYPE_LOGICAL
+        peer.kcp.send(encode_mesh(data_type, frame.encode()))
 
     def _send_logical(self, peer: PeerState, ls: LogicalSession, inner: LogiConnInnerFrame) -> None:
         raw = inner.encode()
@@ -574,12 +578,7 @@ class HyperVaultUdpServer:
     ) -> None:
         if not wire:
             return
-        if data_type == 8:
-            effective_type = DATA_TYPE_ENCRYPTED_PAYLOAD
-        elif data_type == 10:
-            effective_type = DATA_TYPE_FLAGGED_PAYLOAD
-        else:
-            effective_type = data_type
+        effective_type = data_type
         dest_id = wire[0]
         ls = peer.logical.get(dest_id)
         if ls is None or ls.cipher is None:
@@ -696,6 +695,10 @@ class HyperVaultUdpServer:
                 peer = self._peers.get(addr)
                 now_ts = time.time()
                 if peer is None:
+                    if len(data) == KCP_HEADER.size:
+                        _c, init_cmd, *_rest = KCP_HEADER.unpack_from(data, 0)
+                        if init_cmd == CMD_ACK:
+                            return
                     stale_same_ip = [
                         a
                         for a, p in self._peers.items()
@@ -755,7 +758,16 @@ class HyperVaultUdpServer:
                         trace_ev["msg0Len"] = len(msgs[0])
                         trace_ev["msg0Head"] = msgs[0][:80].hex()
                     self._emit("kcp_rx_trace", trace_ev)
-                if not msgs and ack_after == ack_before and not peer.authenticated:
+                is_valid_kcp_ctrl = False
+                if len(data) >= KCP_HEADER.size:
+                    c_conv, c_cmd, _c_frg, _c_wnd, _c_ts, _c_sn, _c_una, c_len = KCP_HEADER.unpack_from(data, 0)
+                    if (
+                        c_conv == peer.kcp.conv
+                        and c_cmd in (CMD_ACK, CMD_WASK, CMD_WINS)
+                        and KCP_HEADER.size + c_len <= len(data)
+                    ):
+                        is_valid_kcp_ctrl = True
+                if not msgs and ack_after == ack_before and not is_valid_kcp_ctrl and not peer.authenticated:
                     prev_drop = self._last_drop_log.get(addr[0], 0.0)
                     if now_ts - prev_drop >= 10.0:
                         self._last_drop_log[addr[0]] = now_ts
@@ -784,7 +796,7 @@ class HyperVaultUdpServer:
                             },
                         )
                     for mf in frames:
-                        if mf.data_type == DATA_TYPE_CONTROL:
+                        if mf.data_type in (DATA_TYPE_PHYSICAL, DATA_TYPE_LOGICAL):
                             try:
                                 mc = MiConnectFrame.decode(mf.payload)
                             except Exception as exc:
@@ -803,7 +815,7 @@ class HyperVaultUdpServer:
                                 self._handle_physical(peer, mc.physical)
                             for lf in mc.logical:
                                 self._handle_logical(peer, lf)
-                        elif mf.data_type in (DATA_TYPE_ENCRYPTED_PAYLOAD, DATA_TYPE_FLAGGED_PAYLOAD, 8, 10):
+                        elif mf.data_type in (DATA_TYPE_ENCRYPTED_PAYLOAD, DATA_TYPE_FLAGGED_PAYLOAD):
                             self._handle_user_payload(peer, mf.data_type, mf.payload, raw_control=mf.raw_control)
                         else:
                             self._emit(

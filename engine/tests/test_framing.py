@@ -9,6 +9,8 @@ from hypervault_engine.framing import (
     DATA_TYPE_CONTROL,
     DATA_TYPE_ENCRYPTED_PAYLOAD,
     DATA_TYPE_FLAGGED_PAYLOAD,
+    DATA_TYPE_LOGICAL,
+    DATA_TYPE_PHYSICAL,
     PHYS_SYNC_REQ,
     DeviceInfo,
     MeshDecoder,
@@ -26,18 +28,19 @@ from hypervault_engine.framing import (
 
 
 def test_mesh_streaming_reassembly():
-    f1 = encode_mesh(DATA_TYPE_CONTROL, b"alpha")
-    f2 = encode_mesh(DATA_TYPE_CONTROL, b"beta-payload")
+    f1 = encode_mesh(DATA_TYPE_PHYSICAL, b"alpha")
+    f2 = encode_mesh(DATA_TYPE_LOGICAL, b"beta-payload")
     assert f1[0] == 0x09
-    assert encode_mesh(DATA_TYPE_ENCRYPTED_PAYLOAD, b"x")[0] == 0x11
-    assert encode_mesh(DATA_TYPE_FLAGGED_PAYLOAD, b"x")[0] == 0x15
+    assert f2[0] == 0x11
+    assert encode_mesh(DATA_TYPE_ENCRYPTED_PAYLOAD, b"x")[0] == 0x21
+    assert encode_mesh(DATA_TYPE_FLAGGED_PAYLOAD, b"x")[0] == 0x29
     combined = f1 + f2
     dec = MeshDecoder()
     assert dec.feed(combined[:3]) == []
     out = dec.feed(combined[3:9])
-    assert len(out) == 1 and out[0].payload == b"alpha" and out[0].raw_control == 0x09
+    assert len(out) == 1 and out[0].payload == b"alpha" and out[0].raw_control == 0x09 and out[0].data_type == DATA_TYPE_PHYSICAL
     out2 = dec.feed(combined[9:])
-    assert len(out2) == 1 and out2[0].payload == b"beta-payload"
+    assert len(out2) == 1 and out2[0].payload == b"beta-payload" and out2[0].raw_control == 0x11 and out2[0].data_type == DATA_TYPE_LOGICAL
 
 
 def test_mesh_0x09_real_hyperos4_ascii_device_info():
@@ -60,10 +63,10 @@ def test_mesh_0x09_real_hyperos4_ascii_device_info():
             ),
         ),
     )
-    wire = encode_mesh(DATA_TYPE_CONTROL, mc.encode())
+    wire = encode_mesh(DATA_TYPE_PHYSICAL, mc.encode())
     assert wire[:2] == b"\x09\x04"
     frames = MeshDecoder().feed(wire)
-    assert len(frames) == 1 and frames[0].data_type == DATA_TYPE_CONTROL and frames[0].raw_control == 0x09
+    assert len(frames) == 1 and frames[0].data_type == DATA_TYPE_PHYSICAL and frames[0].raw_control == 0x09
     decoded = MiConnectFrame.decode(frames[0].payload)
     assert decoded.physical is not None and decoded.physical.sync_request is not None
     dev = decoded.physical.sync_request.device

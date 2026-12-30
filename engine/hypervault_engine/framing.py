@@ -13,7 +13,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from . import protobuf_wire as pb
 
-DATA_TYPE_CONTROL = 2
+DATA_TYPE_PHYSICAL = 1
+DATA_TYPE_LOGICAL = 2
+DATA_TYPE_CONTROL = DATA_TYPE_LOGICAL
 DATA_TYPE_ENCRYPTED_PAYLOAD = 4
 DATA_TYPE_FLAGGED_PAYLOAD = 5
 
@@ -56,9 +58,9 @@ class MeshFrame:
 
 def encode_mesh(data_type: int, payload: bytes, *, raw_control: Optional[int] = None) -> bytes:
     if raw_control is None:
-        if not 0 <= data_type <= 63:
-            raise FramingError("mesh data_type must fit in 6 bits")
-        control = 1 | (data_type << 2)
+        if not 0 <= data_type <= 31:
+            raise FramingError("mesh data_type must fit in 5 bits")
+        control = 1 | (data_type << 3)
     else:
         control = raw_control & 0xFF
     total = len(payload) + 4
@@ -85,7 +87,7 @@ class MeshDecoder:
         while len(self._buf) >= 4:
             control = self._buf[0]
             header_meta = self._buf[1]
-            version = control & 0x03
+            version = control & 0x07
             if version != 1:
                 self._closed = True
                 raise FramingError(f"unsupported mesh frame version: {version}")
@@ -101,7 +103,7 @@ class MeshDecoder:
                 break
             payload = bytes(self._buf[header_len:total])
             del self._buf[:total]
-            frames.append(MeshFrame(data_type=control >> 2, payload=payload, raw_control=control))
+            frames.append(MeshFrame(data_type=control >> 3, payload=payload, raw_control=control))
         return frames
 
 

@@ -231,17 +231,18 @@ To support VLANs/mesh Wi-Fi that drop multicast, operators may configure up to 3
 ### 4.2 Mesh Stream Framing
 
 ```
-Byte 0:   (version & 0x03) | ((data_type & 0x3F) << 2)   # version = 1 (type 2 -> 0x09, 4 -> 0x11, 5 -> 0x15)
+Byte 0:   (version & 0x07) | ((data_type & 0x1F) << 3)   # version = 1
 Byte 1:   header_len                                      # encoder writes 4; decoder accepts 4..15 with upper nibble 0
 Bytes 2-3: BE16(total_len)                                # includes header_len; max 65535
 Bytes header_len..total_len: payload
 ```
 
-| `data_type` | Description |
-|---|---|
-| `2` | Physical / Logical control protobuf (`MiConnectFrame`) |
-| `4` | Encrypted user payload: `dest_logical_id:u8 \|\| AES-256-GCM record` |
-| `5` | Flagged user payload: `dest_logical_id:u8 \|\| encrypted_flag:u8 \|\| payload` |
+| `data_type` | Byte 0 | Description |
+|---|---|---|
+| `1` | `0x09` | Physical control (`MiConnectFrame.v0.physical`) |
+| `2` | `0x11` | Logical control (`MiConnectFrame.v0.logical`) |
+| `4` | `0x21` | Encrypted user payload: `dest_logical_id:u8` + `AES-256-GCM record` |
+| `5` | `0x29` | Flagged user payload: `dest_logical_id:u8` + `encrypted_flag:u8` + `payload` |
 
 ### 4.3 Netbus Protobuf Schemas
 
