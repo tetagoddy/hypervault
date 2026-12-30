@@ -149,6 +149,10 @@ func (m *Manager) ArmRestore(accountID, accountBackupDir, sourceDeviceID, target
 	if err != nil {
 		return Task{}, err
 	}
+	fi, err := os.Stat(sourcePath)
+	if err != nil || !fi.IsDir() {
+		return Task{}, errors.New("sourcePath must be an existing snapshot directory")
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -231,13 +235,37 @@ func (m *Manager) IsSourceActive(snapshotPath string) bool {
 	return false
 }
 
+func (m *Manager) StopAccount(accountID, accountBackupDir string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stopped := 0
+	restoreRoot := filepath.Join(accountBackupDir, "backups", ".restore")
+	for id, am := range m.mounts {
+		if am.task.AccountID == accountID {
+			_ = am.unmount()
+			cleanupEmptyDirs(am.task.MountPath, restoreRoot)
+			delete(m.mounts, id)
+			stopped++
+		}
+	}
+	if stopped > 0 {
+		_ = m.writeActivePointerLocked(accountID, accountBackupDir)
+	}
+	return stopped
+}
+
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	accts := make(map[string]string)
 	for id, am := range m.mounts {
+		accts[am.task.AccountID] = am.accountBackupDir
 		_ = am.unmount()
 		restoreRoot := filepath.Join(am.accountBackupDir, "backups", ".restore")
 		cleanupEmptyDirs(am.task.MountPath, restoreRoot)
 		delete(m.mounts, id)
+	}
+	for aid, dir := range accts {
+		_ = m.writeActivePointerLocked(aid, dir)
 	}
 }

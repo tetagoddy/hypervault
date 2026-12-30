@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import struct
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -207,7 +207,16 @@ class DfsRpcService:
         replies = self.handle_json(pkt.payload)
         return [encode_npacket(r, message_id=pkt.message_id) for r in replies]
 
-    def handle_json(self, raw: bytes) -> List[bytes]:
+    def handle_npacket_async(self, wire: bytes, async_reply_fn: Callable[[bytes], None]) -> List[bytes]:
+        pkt = decode_npacket(wire)
+
+        def _send_async(json_bytes: bytes) -> None:
+            async_reply_fn(encode_npacket(json_bytes, message_id=pkt.message_id))
+
+        replies = self.handle_json(pkt.payload, async_reply_fn=_send_async)
+        return [encode_npacket(r, message_id=pkt.message_id) for r in replies]
+
+    def handle_json(self, raw: bytes, *, async_reply_fn: Optional[Callable[[bytes], None]] = None) -> List[bytes]:
         try:
             msg = json.loads(
                 raw.decode("utf-8"),
@@ -302,7 +311,21 @@ class DfsRpcService:
         if method == "distributedfile.getFileMd5":
             if len(params) != 2 or not isinstance(params[0], str) or not isinstance(params[1], str):
                 return [rpc_error(-32602, "Invalid params", req_id)]
-            fut: Future = self._pool.submit(self._checksum_provider, params[0], params[1])
+            peer_arg, path_arg = params[0], params[1]
+            if async_reply_fn is not None:
+                def _compute_and_reply() -> None:
+                    try:
+                        digest = self._checksum_provider(peer_arg, path_arg)
+                    except Exception as exc:
+                        self._emit("rpc_checksum_error", {"error": str(exc)})
+                        async_reply_fn(rpc_error(-32603, "Checksum unavailable", req_id))
+                        return
+                    self._emit("rpc_checksum", {"ok": True})
+                    async_reply_fn(rpc_success(req_id, digest))
+
+                self._pool.submit(_compute_and_reply)
+                return []
+            fut = self._pool.submit(self._checksum_provider, peer_arg, path_arg)
             try:
                 digest = fut.result(timeout=120.0)
             except Exception as exc:

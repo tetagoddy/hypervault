@@ -304,9 +304,13 @@ func (m *Manager) superviseEngine(rt *runtime, kcpPort int) {
 			return
 		default:
 		}
+		startedAt := time.Now()
 		waitCh := m.launchEngine(rt, kcpPort)
 		if waitCh != nil {
 			err := <-waitCh
+			if time.Since(startedAt) > 30*time.Second {
+				backoff = time.Second
+			}
 			select {
 			case <-m.stopCh:
 				return
@@ -361,6 +365,7 @@ func (m *Manager) launchEngine(rt *runtime, kcpPort int) <-chan error {
 
 	cmd := exec.Command(m.cfg.PythonBin, args...)
 	cmd.Env = append(os.Environ(), "PYTHONPATH="+m.cfg.EngineDir, "PYTHONUNBUFFERED=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		m.diag.Error("engine", rt.rec.ID, "stdin pipe failed", map[string]any{"error": err.Error()})
@@ -381,9 +386,12 @@ func (m *Manager) launchEngine(rt *runtime, kcpPort int) <-chan error {
 		return nil
 	}
 
+	rt.stdinMu.Lock()
+	rt.stdin = stdin
+	rt.stdinMu.Unlock()
+
 	rt.mu.Lock()
 	rt.cmd = cmd
-	rt.stdin = stdin
 	rt.engineRunning = true
 	rt.mu.Unlock()
 
@@ -392,6 +400,11 @@ func (m *Manager) launchEngine(rt *runtime, kcpPort int) <-chan error {
 	go m.readEngineStderr(rt, stderr)
 	go func() {
 		err := cmd.Wait()
+		rt.stdinMu.Lock()
+		if rt.stdin == stdin {
+			rt.stdin = nil
+		}
+		rt.stdinMu.Unlock()
 		rt.mu.Lock()
 		rt.engineRunning = false
 		rt.mu.Unlock()
@@ -405,13 +418,27 @@ func (m *Manager) sendCmd(rt *runtime, cmd map[string]any) error {
 	if err != nil {
 		return err
 	}
-	rt.stdinMu.Lock()
-	defer rt.stdinMu.Unlock()
-	if rt.stdin == nil {
-		return errors.New("protocol engine stdin unavailable")
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		rt.stdinMu.Lock()
+		w := rt.stdin
+		if w != nil {
+			_, err = w.Write(append(raw, '\n'))
+			rt.stdinMu.Unlock()
+			return err
+		}
+		rt.stdinMu.Unlock()
+		if time.Now().After(deadline) {
+			return errors.New("protocol engine stdin unavailable")
+		}
+		select {
+		case <-m.stopCh:
+			return errors.New("account manager shutting down")
+		case <-rt.stopCh:
+			return errors.New("account stopped")
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
-	_, err = rt.stdin.Write(append(raw, '\n'))
-	return err
 }
 
 func (m *Manager) readEngineStdout(rt *runtime, r io.Reader) {
@@ -672,8 +699,11 @@ func (m *Manager) Delete(id string, deleteData bool) error {
 	}
 
 	_ = m.sendCmd(rt, map[string]any{"cmd": "shutdown"})
-	if rt.cmd != nil && rt.cmd.Process != nil {
-		_ = rt.cmd.Process.Signal(syscall.SIGTERM)
+	rt.mu.RLock()
+	cmd := rt.cmd
+	rt.mu.RUnlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 	}
 	rt.smb.Stop()
 	_ = os.RemoveAll(rt.smb.RunBase)
@@ -696,8 +726,11 @@ func (m *Manager) Shutdown() {
 
 	for _, rt := range list {
 		_ = m.sendCmd(rt, map[string]any{"cmd": "shutdown"})
-		if rt.cmd != nil && rt.cmd.Process != nil {
-			_ = rt.cmd.Process.Signal(syscall.SIGTERM)
+		rt.mu.RLock()
+		cmd := rt.cmd
+		rt.mu.RUnlock()
+		if cmd != nil && cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		}
 		rt.smb.Stop()
 	}

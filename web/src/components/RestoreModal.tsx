@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { AccountView, apiFetch, relSnapshotPath, Snapshot } from '../api';
 
@@ -20,16 +20,27 @@ export function RestoreModal({
   const [targetDevId, setTargetDevId] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+
+  const snapshotId = snapshot?.id;
+
   useEffect(() => {
-    if (!snapshot) return;
+    if (!snapshotId) return;
     setTargetDevId('');
     setBusy(false);
+  }, [snapshotId]);
+
+  useEffect(() => {
+    if (!snapshotId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) onClose();
+      if (e.key === 'Escape' && !busyRef.current) onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [snapshot, busy, onClose]);
+  }, [snapshotId]);
 
   if (!snapshot) return null;
 
@@ -51,7 +62,7 @@ export function RestoreModal({
     <div className="modal-backdrop" onClick={() => !busy && onClose()}>
       <div className="modal" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
         <div className="row-between" style={{ marginBottom: 10 }}>
-          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>挂载只读跨设备还原</h3>
+          <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>挂载只读跨设备还原</h3>
           <button className="btn btn-ghost btn-icon" disabled={busy} onClick={onClose} aria-label="关闭">
             <X size={16} />
           </button>

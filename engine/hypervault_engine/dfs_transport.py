@@ -412,15 +412,17 @@ class DfsDataEndpoint:
         peer_ip: str,
         server_channel_id: int,
         trans_key: bytes,
-        packet_handler: Callable[[bytes], List[bytes]],
+        packet_handler: Optional[Callable[[bytes], List[bytes]]] = None,
+        async_packet_handler: Optional[Callable[[bytes, Callable[[bytes], None]], List[bytes]]] = None,
         on_event: Optional[Callable[[str, dict], None]] = None,
         conv: int = KCP_CONV,
     ) -> None:
         self._peer_ip = peer_ip
         self._packet_handler = packet_handler
+        self._async_packet_handler = async_packet_handler
         self._on_event = on_event
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._socket.bind((host_ip, 0))
+        self._socket.bind(("0.0.0.0", 0))
         self._socket.setblocking(False)
         self.port: int = self._socket.getsockname()[1]
 
@@ -479,7 +481,12 @@ class DfsDataEndpoint:
                     for raw in ctrl_out:
                         self._kcp.send(raw)
                     for npkt in npackets:
-                        replies = self._packet_handler(npkt)
+                        if self._async_packet_handler is not None:
+                            replies = self._async_packet_handler(npkt, self.queue_packet)
+                        elif self._packet_handler is not None:
+                            replies = self._packet_handler(npkt)
+                        else:
+                            replies = []
                         for rep in replies:
                             self._kcp.send(self._data_sock.seal(rep))
 

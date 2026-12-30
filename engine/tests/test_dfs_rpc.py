@@ -103,3 +103,90 @@ def test_rpc_init_get_path_info_md5_and_fallbacks():
         assert mr["result"] == -1
     finally:
         svc.close()
+
+
+def test_dfs_data_endpoint_async_md5_non_blocking_and_wildcard_bind() -> None:
+    import socket
+    import time
+    from hypervault_engine.dfs_transport import (
+        DfsDataEndpoint,
+        decode_negotiation,
+        decrypt_data_packet,
+        encode_client_info,
+        encrypt_data_packet,
+    )
+    from hypervault_engine.kcp import KCP_CONV, KcpSession
+
+    def slow_md5(_peer: str, _path: str) -> str:
+        time.sleep(0.35)
+        return "0123456789abcdef0123456789abcdef"
+
+    svc = DfsRpcService(
+        server_did_short="CAFEBABE",
+        smb_info_provider=lambda: SambaUserInfo("hv", "pw", 1446),
+        path_info_provider=lambda _p: [],
+        exists_provider=lambda _p, _path: True,
+        remove_provider=lambda _p, _path: 0,
+        checksum_provider=slow_md5,
+    )
+    trans_key = b"\x44" * 32
+    # Non-local host_ip proves 0.0.0.0 wildcard bind succeeds in NAT/bridge Docker containers
+    ep = DfsDataEndpoint(
+        host_ip="198.51.100.10",
+        peer_ip="127.0.0.1",
+        server_channel_id=101,
+        trans_key=trans_key,
+        async_packet_handler=svc.handle_npacket_async,
+    )
+    ep.start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setblocking(False)
+    try:
+        addr = ("127.0.0.1", ep.port)
+        kcp = KcpSession(conv=KCP_CONV)
+        t0 = int(time.monotonic() * 1000)
+        kcp.send(encode_client_info(101))
+        neg_msg = None
+        while time.monotonic() < (t0 / 1000.0) + 2.0 and neg_msg is None:
+            for dg in kcp.update(int(time.monotonic() * 1000) - t0):
+                sock.sendto(dg, addr)
+            try:
+                data, _ = sock.recvfrom(65535)
+                msgs = kcp.input(data)
+                if msgs:
+                    neg_msg = msgs[0]
+            except BlockingIOError:
+                time.sleep(0.005)
+        assert neg_msg is not None
+        assert decode_negotiation(neg_msg).kind == 1
+
+        # Send slow getFileMd5 first, then fast isExist immediately after
+        md5_pkt = encode_npacket(
+            json.dumps({"jsonrpc": "2.0", "id": 10, "method": "distributedfile.getFileMd5", "params": ["p1", "/f"]}).encode("utf-8")
+        )
+        exist_pkt = encode_npacket(
+            json.dumps({"jsonrpc": "2.0", "id": 11, "method": "distributedfile.isExist", "params": ["p1", "/f"]}).encode("utf-8")
+        )
+        kcp.send(encrypt_data_packet(trans_key, md5_pkt))
+        kcp.send(encrypt_data_packet(trans_key, exist_pkt))
+
+        replies = []
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and len(replies) < 2:
+            for dg in kcp.update(int(time.monotonic() * 1000) - t0):
+                sock.sendto(dg, addr)
+            try:
+                data, _ = sock.recvfrom(65535)
+                for m in kcp.input(data):
+                    replies.append(json.loads(decode_npacket(decrypt_data_packet(trans_key, m)).payload))
+            except BlockingIOError:
+                time.sleep(0.005)
+
+        assert len(replies) == 2
+        # Fast isExist (id=11) MUST arrive before slow getFileMd5 (id=10)!
+        assert replies[0]["id"] == 11 and replies[0]["result"] is True
+        assert replies[1]["id"] == 10 and replies[1]["result"] == "0123456789abcdef0123456789abcdef"
+    finally:
+        sock.close()
+        ep.stop()
+        svc.close()

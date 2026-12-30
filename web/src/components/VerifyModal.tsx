@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 import { formatBytes, VerifyReport } from '../api';
 import { SegmentedControl } from './SegmentedControl';
@@ -22,16 +22,21 @@ export function VerifyModal({
   onClose: () => void;
 }) {
   const [onlyFailed, setOnlyFailed] = useState(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (open) setOnlyFailed(false);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
-    setOnlyFailed(false);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 

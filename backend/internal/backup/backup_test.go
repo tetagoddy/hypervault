@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -120,5 +121,20 @@ func TestMetaStorePersistenceAndApply(t *testing.T) {
 	}
 	if ms2.IsPinned("acct-1/Dev--1/.AllBackup/snap1") {
 		t.Fatal("expected snap1 unpinned")
+	}
+}
+
+func TestScanAccountEmptyAlbumHasNonZeroModTime(t *testing.T) {
+	acctDir := t.TempDir()
+	albumDir := filepath.Join(acctDir, "backups", ".devices", "Xiaomi--aabbccddeeff", "Camera")
+	if err := os.MkdirAll(albumDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	snaps := ScanAccount("acct-1", acctDir)
+	if len(snaps) != 1 {
+		t.Fatalf("expected 1 album snapshot, got %d", len(snaps))
+	}
+	if strings.HasPrefix(snaps[0].ModTime, "0001-") {
+		t.Fatalf("expected non-zero ModTime for empty album dir, got %s", snaps[0].ModTime)
 	}
 }

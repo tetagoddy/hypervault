@@ -239,6 +239,7 @@ func (in *Instance) superviseSMBD() {
 		}
 		cmd := exec.Command("smbd", "-F", "--no-process-group", "-s", confPath)
 		cmd.Env = os.Environ()
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		stderrBuf := &cappedBuffer{max: 2048}
 		cmd.Stderr = stderrBuf
 		if err := cmd.Start(); err != nil {
@@ -365,9 +366,10 @@ func (in *Instance) Stop() {
 		_ = ln.Close()
 	}
 	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
+		pid := cmd.Process.Pid
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
 		time.AfterFunc(3*time.Second, func() {
-			_ = cmd.Process.Kill()
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
 		})
 	}
 }

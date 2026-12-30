@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hypervault-nas/hypervault/internal/accounts"
 	"github.com/hypervault-nas/hypervault/internal/auth"
@@ -210,5 +211,135 @@ func TestPreviewSelfTestMetaAndWebhookEndpoints(t *testing.T) {
 	handler.ServeHTTP(unauthRec, unauthReq)
 	if unauthRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without cookie, got %d", unauthRec.Code)
+	}
+}
+
+func TestSecurityAndGlobalSortRegressions(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := &config.Config{
+		WebPort:      8868,
+		KCPPortBase:  49521,
+		SMBPortBase:  1446,
+		SMBInnerBase: 24460,
+		DataDir:      filepath.Join(tmp, "data"),
+		BackupDir:    filepath.Join(tmp, "backups"),
+		RunDir:       filepath.Join(tmp, "run"),
+		HostIP:       "127.0.0.1",
+		PythonBin:    "true",
+		Settings: config.Settings{
+			DisplayName: "TestNAS",
+			AllowCIDRs:  []string{"127.0.0.1/32"},
+		},
+	}
+	_ = os.MkdirAll(cfg.DataDir, 0o700)
+	_ = os.MkdirAll(cfg.BackupDir, 0o755)
+	_ = os.MkdirAll(filepath.Join(cfg.RunDir, "samba"), 0o700)
+
+	hub := diag.NewHub(100)
+	authSvc, _ := auth.NewService(cfg.DataDir)
+	acctMgr := accounts.NewManager(cfg, hub)
+	fuseMgr := fuseview.NewManager()
+	metaStore, _ := backup.NewMetaStore(cfg.DataDir)
+
+	srv, err := NewServer(cfg, hub, authSvc, acctMgr, fuseMgr, metaStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := srv.Handler()
+
+	// Create 2 accounts via API? On Go test without smbd binary we can seed accounts.json or check if Create works.
+	// Note: Create starts smbd which may not be installed in unit test env, so seed accounts.json?
+	// LoadAndStart calls startAccount which runs smbd in background; BackupDir scanning only reads acctMgr.List().
+	// Actually accounts.Manager.Create fails only if smbd Listen fails, not if smbd binary is missing (superviseSMBD is async!).
+	create := func(label string) string {
+		req := httptest.NewRequest("POST", "/api/v1/accounts", strings.NewReader(`{"label":"`+label+`"}`))
+		req.RemoteAddr = "127.0.0.1:50000"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create account failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out["id"].(string)
+	}
+	acct1 := create("Acct1")
+	acct2 := create("Acct2")
+	defer acctMgr.Shutdown()
+
+	dir1, _ := acctMgr.AccountBackupDir(acct1)
+	dir2, _ := acctMgr.AccountBackupDir(acct2)
+	s1 := filepath.Join(dir1, "backups", ".devices", "Phone1--11111111", ".AllBackup", "snap-old")
+	s2 := filepath.Join(dir2, "backups", ".devices", "Phone2--22222222", ".AllBackup", "snap-new")
+	_ = os.MkdirAll(s1, 0o755)
+	_ = os.MkdirAll(s2, 0o755)
+	f1 := filepath.Join(s1, "end")
+	f2 := filepath.Join(s2, "end")
+	_ = os.WriteFile(f1, []byte("ok"), 0o644)
+	_ = os.WriteFile(f2, []byte("ok"), 0o644)
+	oldTime := time.Now().Add(-2 * time.Hour)
+	newTime := time.Now().Add(-1 * time.Minute)
+	_ = os.Chtimes(f1, oldTime, oldTime)
+	_ = os.Chtimes(f2, newTime, newTime)
+
+	// 1. Overview recentSnapshots must sort globally newest-first across accounts (s2 before s1)
+	ovReq := httptest.NewRequest("GET", "/api/v1/overview", nil)
+	ovReq.RemoteAddr = "127.0.0.1:50000"
+	ovRec := httptest.NewRecorder()
+	handler.ServeHTTP(ovRec, ovReq)
+	var ov struct {
+		RecentSnapshots []backup.Snapshot `json:"recentSnapshots"`
+	}
+	_ = json.Unmarshal(ovRec.Body.Bytes(), &ov)
+	if len(ov.RecentSnapshots) != 2 || ov.RecentSnapshots[0].Name != "snap-new" {
+		t.Fatalf("expected global sort snap-new first, got %+v", ov.RecentSnapshots)
+	}
+
+	// 2. Trash parent directory must be rejected with 400 (cannot bypass pin/FUSE)
+	trashBad := httptest.NewRequest("POST", "/api/v1/backups/trash", strings.NewReader(`{"accountId":"`+acct1+`","path":"backups"}`))
+	trashBad.RemoteAddr = "127.0.0.1:50000"
+	trashBadRec := httptest.NewRecorder()
+	handler.ServeHTTP(trashBadRec, trashBad)
+	if trashBadRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-snapshot trash path, got %d %s", trashBadRec.Code, trashBadRec.Body.String())
+	}
+
+	// 3. ZIP download missing path returns 404, traversal returns 400
+	zipMissing := httptest.NewRequest("GET", "/api/v1/backups/zip?accountId="+acct1+"&path=backups/.devices/none", nil)
+	zipMissing.RemoteAddr = "127.0.0.1:50000"
+	zipMissingRec := httptest.NewRecorder()
+	handler.ServeHTTP(zipMissingRec, zipMissing)
+	if zipMissingRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing zip path, got %d", zipMissingRec.Code)
+	}
+	zipTrav := httptest.NewRequest("GET", "/api/v1/backups/zip?accountId="+acct1+"&path=..\\secret", nil)
+	zipTrav.RemoteAddr = "127.0.0.1:50000"
+	zipTravRec := httptest.NewRecorder()
+	handler.ServeHTTP(zipTravRec, zipTrav)
+	if zipTravRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid backslash zip path, got %d", zipTravRec.Code)
+	}
+	zipCleanTrav := httptest.NewRequest("GET", "/api/v1/backups/zip?accountId="+acct1+"&path=../secret", nil)
+	zipCleanTrav.RemoteAddr = "127.0.0.1:50000"
+	zipCleanTravRec := httptest.NewRecorder()
+	handler.ServeHTTP(zipCleanTravRec, zipCleanTrav)
+	if zipCleanTravRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for confined non-existent zip path, got %d", zipCleanTravRec.Code)
+	}
+
+	// 4. Settings rejects invalid CIDR and self-locking CIDR
+	badCidr := httptest.NewRequest("PUT", "/api/v1/settings", strings.NewReader(`{"allowCidrs":["not-a-cidr"]}`))
+	badCidr.RemoteAddr = "127.0.0.1:50000"
+	badCidrRec := httptest.NewRecorder()
+	handler.ServeHTTP(badCidrRec, badCidr)
+	if badCidrRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid CIDR, got %d", badCidrRec.Code)
+	}
+	lockoutCidr := httptest.NewRequest("PUT", "/api/v1/settings", strings.NewReader(`{"allowCidrs":["10.0.0.0/8"]}`))
+	lockoutCidr.RemoteAddr = "127.0.0.1:50000"
+	lockoutCidrRec := httptest.NewRecorder()
+	handler.ServeHTTP(lockoutCidrRec, lockoutCidr)
+	if lockoutCidrRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for self-locking CIDR, got %d %s", lockoutCidrRec.Code, lockoutCidrRec.Body.String())
 	}
 }

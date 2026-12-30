@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
@@ -50,8 +50,13 @@ export function SnapshotDrawer({
   const [note, setNote] = useState('');
   const [savingMeta, setSavingMeta] = useState(false);
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const snapshotId = snapshot?.id;
+
   useEffect(() => {
-    if (!snapshot) return;
+    if (!snapshotId || !snapshot) return;
+    let active = true;
     setPinned(Boolean(snapshot.pinned));
     setNote(snapshot.note || '');
     setAppQuery('');
@@ -61,20 +66,36 @@ export function SnapshotDrawer({
       void apiFetch<DescriptorData>(
         `/api/v1/backups/descriptor?accountId=${encodeURIComponent(snapshot.accountId)}&path=${encodeURIComponent(relSnapshotPath(snapshot))}`,
       )
-        .then((d) => setDesc(d))
-        .catch(() => setDesc(null))
-        .finally(() => setLoadingDesc(false));
+        .then((d) => {
+          if (active) setDesc(d);
+        })
+        .catch(() => {
+          if (active) setDesc(null);
+        })
+        .finally(() => {
+          if (active) setLoadingDesc(false);
+        });
+    } else {
+      setLoadingDesc(false);
     }
-  }, [snapshot]);
+    return () => {
+      active = false;
+    };
+  }, [snapshotId]);
 
   useEffect(() => {
-    if (!snapshot) return;
+    if (!snapshotId || savingMeta || !snapshot) return;
+    setPinned(Boolean(snapshot.pinned));
+  }, [snapshotId, snapshot?.pinned, savingMeta]);
+
+  useEffect(() => {
+    if (!snapshotId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [snapshot, onClose]);
+  }, [snapshotId]);
 
   if (!snapshot) return null;
 
@@ -209,7 +230,7 @@ export function SnapshotDrawer({
             ) : filteredItems.length === 0 ? (
               <div className="stat-sub">未找到匹配的备份条目。</div>
             ) : (
-              <div style={{ border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden' }}>
+              <div style={{ border: '1px solid var(--border)', borderRadius: 14, overflow: 'hidden' }}>
                 {filteredItems.slice(0, 80).map((it, idx) => (
                   <div
                     key={`${it.fileName}-${idx}`}
@@ -252,6 +273,7 @@ export function SnapshotDrawer({
           <a
             className="btn btn-sm"
             href={`/api/v1/backups/zip?accountId=${encodeURIComponent(snapshot.accountId)}&path=${encodeURIComponent(relSnapshotPath(snapshot))}`}
+            onClick={() => notify('info', '正在准备流式 ZIP 下载...')}
           >
             <Archive size={13} /> 下载 ZIP
           </a>

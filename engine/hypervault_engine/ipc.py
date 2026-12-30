@@ -261,11 +261,14 @@ class EngineController:
             if self._paused:
                 self._stop_network()
             else:
+                ver = self._next_discovery_version()
+                if self._udp:
+                    self._udp.update_identity_meta(display_name=self.display_name, state_version=ver)
                 if self._mdns:
                     self._mdns.update(
                         display_name=self.display_name,
                         directed_targets=self.directed_targets,
-                        state_version=self._next_discovery_version(),
+                        state_version=ver,
                     )
                 else:
                     self._start_network()

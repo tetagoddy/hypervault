@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import {
   AccountView,
+  ApiError,
   apiFetch,
   formatRate,
   Overview,
@@ -62,11 +63,13 @@ export function App() {
   });
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() => resolveTheme(themePref));
 
-  const [authState, setAuthState] = useState<{ checked: boolean; required: boolean; authed: boolean }>({
+  const [authState, setAuthState] = useState<{ checked: boolean; required: boolean; authed: boolean; error: string }>({
     checked: false,
     required: false,
     authed: false,
+    error: '',
   });
+  const refreshInFlightRef = useRef(false);
   const [page, setPage] = useState<Page>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -121,25 +124,37 @@ export function App() {
   const checkAuth = useCallback(async () => {
     try {
       const st = await apiFetch<{ authRequired: boolean; authenticated: boolean }>('/api/v1/auth/status');
-      setAuthState({ checked: true, required: st.authRequired, authed: st.authenticated });
-    } catch {
-      setAuthState({ checked: true, required: false, authed: true });
+      setAuthState({ checked: true, required: st.authRequired, authed: st.authenticated, error: '' });
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : '无法连接到 HyperVault 服务';
+      setAuthState({ checked: true, required: false, authed: false, error: msg });
     }
   }, []);
 
   const refreshCore = useCallback(async () => {
-    const [ov, ac, bk, rs] = await Promise.all([
-      apiFetch<Overview>('/api/v1/overview'),
-      apiFetch<{ accounts: AccountView[] }>('/api/v1/accounts'),
-      apiFetch<{ snapshots: Snapshot[] }>('/api/v1/backups'),
-      apiFetch<{ tasks: RestoreTask[] }>('/api/v1/restore'),
-    ]);
-    setOverview(ov);
-    setAccounts(ac.accounts || []);
-    setSnapshots(bk.snapshots || []);
-    setRestores(rs.tasks || []);
-    setRateHistory((prev) => [...prev.slice(-59), { rx: ov.smbRxRate || 0, tx: ov.smbTxRate || 0 }]);
-  }, []);
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    try {
+      const [ov, ac, bk, rs] = await Promise.all([
+        apiFetch<Overview>('/api/v1/overview'),
+        apiFetch<{ accounts: AccountView[] }>('/api/v1/accounts'),
+        apiFetch<{ snapshots: Snapshot[] }>('/api/v1/backups'),
+        apiFetch<{ tasks: RestoreTask[] }>('/api/v1/restore'),
+      ]);
+      setOverview(ov);
+      setAccounts(ac.accounts || []);
+      setSnapshots(bk.snapshots || []);
+      setRestores(rs.tasks || []);
+      setRateHistory((prev) => [...prev.slice(-59), { rx: ov.smbRxRate || 0, tx: ov.smbTxRate || 0 }]);
+    } catch (e: unknown) {
+      if (e instanceof ApiError && e.status === 401) {
+        void checkAuth();
+      }
+      throw e;
+    } finally {
+      refreshInFlightRef.current = false;
+    }
+  }, [checkAuth]);
 
   useEffect(() => {
     void checkAuth();
@@ -147,9 +162,9 @@ export function App() {
 
   useEffect(() => {
     if (!authState.checked || !authState.authed) return;
-    void refreshCore();
+    void refreshCore().catch(() => {});
     const timer = setInterval(() => {
-      void refreshCore();
+      void refreshCore().catch(() => {});
     }, 3000);
     return () => clearInterval(timer);
   }, [authState.checked, authState.authed, refreshCore]);
@@ -184,6 +199,19 @@ export function App() {
       </div>
     );
   }
+  if (authState.error) {
+    return (
+      <div className="login-wrap">
+        <div className="card login-card" style={{ textAlign: 'center' }}>
+          <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 8 }}>无法访问 HyperVault</div>
+          <div className="stat-sub" style={{ marginBottom: 16 }}>{authState.error}</div>
+          <button className="btn btn-primary" onClick={() => void checkAuth()}>
+            重新连接
+          </button>
+        </div>
+      </div>
+    );
+  }
   if (!authState.authed) {
     return (
       <LoginPage
@@ -205,7 +233,7 @@ export function App() {
           <img src={logoSvg} alt="HyperVault" className="brand-logo" />
           <div style={{ minWidth: 0 }}>
             <div className="brand-name">HyperVault</div>
-            <div className="brand-sub">v{overview?.version || '0.3.0'}</div>
+            <div className="brand-sub">v{overview?.version || '0.3.3'}</div>
           </div>
           <button
             className="btn btn-ghost btn-icon mobile-menu-btn"

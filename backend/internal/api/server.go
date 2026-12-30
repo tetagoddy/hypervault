@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -268,6 +269,7 @@ func (s *Server) allSnapshots() []backup.Snapshot {
 	if s.meta != nil {
 		s.meta.Apply(out)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ModTime > out[j].ModTime })
 	return out
 }
 
@@ -402,8 +404,12 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if acctDir, err := s.accounts.AccountBackupDir(id); err == nil {
+		s.fuse.StopAccount(id, acctDir)
+	}
 	deleteData := r.URL.Query().Get("deleteData") == "true"
-	if err := s.accounts.Delete(r.PathValue("id"), deleteData); err != nil {
+	if err := s.accounts.Delete(id, deleteData); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
@@ -524,14 +530,19 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDownloadZIP(w http.ResponseWriter, r *http.Request) {
-	acctDir, err := s.accounts.AccountBackupDir(r.URL.Query().Get("accountId"))
+	acctID := r.URL.Query().Get("accountId")
+	rel := r.URL.Query().Get("path")
+	acctDir, full, err := s.resolveSnapshotPath(acctID, rel)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	rel := r.URL.Query().Get("path")
+	if _, err := os.Stat(full); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "snapshot or path not found"})
+		return
+	}
 	if err := backup.StreamZIP(w, acctDir, rel, ""); err != nil {
-		s.diag.Error("backup", r.URL.Query().Get("accountId"), "StreamZIP failed", map[string]any{"error": err.Error()})
+		s.diag.Error("backup", acctID, "StreamZIP failed", map[string]any{"error": err.Error()})
 	}
 }
 
@@ -638,17 +649,39 @@ func (s *Server) handleTrashSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := s.fuse.IsSourceActive(full); err {
+	cleanFull := filepath.Clean(full)
+	acctSnaps := backup.ScanAccount(req.AccountID, acctDir)
+	if s.meta != nil {
+		s.meta.Apply(acctSnaps)
+	}
+	var matched *backup.Snapshot
+	for i := range acctSnaps {
+		if filepath.Clean(acctSnaps[i].Path) == cleanFull {
+			matched = &acctSnaps[i]
+			break
+		}
+	}
+	if matched == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "目标路径不是有效的备份快照"})
+		return
+	}
+	if s.fuse.IsSourceActive(cleanFull) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "snapshot is currently mounted for cross-device restore"})
 		return
 	}
-	for _, sn := range s.allSnapshots() {
-		if sn.Path == full && sn.Pinned {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "该快照已锁定保护，请先取消锁定后再移入回收站"})
-			return
-		}
+	if matched.Pinned {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "该快照已锁定保护，请先取消锁定后再移入回收站"})
+		return
 	}
-	item, err := trash.MoveToTrash(req.AccountID, acctDir, req.DeviceName, req.SnapshotName, full)
+	devName := req.DeviceName
+	if devName == "" {
+		devName = matched.DeviceName
+	}
+	snapName := req.SnapshotName
+	if snapName == "" {
+		snapName = matched.Name
+	}
+	item, err := trash.MoveToTrash(req.AccountID, acctDir, devName, snapName, cleanFull)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -1090,13 +1123,36 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "lowSpaceWarnGb must be >= 0"})
 		return
 	}
+	var cleanedCIDRs []string
+	if len(req.AllowCIDRs) > 0 {
+		for _, raw := range req.AllowCIDRs {
+			item := strings.TrimSpace(raw)
+			if item == "" {
+				continue
+			}
+			if _, _, err := net.ParseCIDR(item); err != nil && net.ParseIP(item) == nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "CIDR 格式无效: " + item})
+				return
+			}
+			cleanedCIDRs = append(cleanedCIDRs, item)
+		}
+		if len(cleanedCIDRs) > 0 {
+			clientIP := auth.ClientIP(r)
+			if !auth.IPAllowed(clientIP, cleanedCIDRs) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{
+					"error": fmt.Sprintf("新的网段白名单不包含当前访问 IP（%s），已拒绝保存以防锁定自己", clientIP),
+				})
+				return
+			}
+		}
+	}
 	cleanName := strings.TrimSpace(req.DisplayName)
 	if err := s.cfg.UpdateSettings(func(st *config.Settings) {
 		if cleanName != "" {
 			st.DisplayName = cleanName
 		}
-		if len(req.AllowCIDRs) > 0 {
-			st.AllowCIDRs = req.AllowCIDRs
+		if len(cleanedCIDRs) > 0 {
+			st.AllowCIDRs = cleanedCIDRs
 		}
 		if req.LowSpaceWarnGB != nil {
 			st.LowSpaceWarnGB = *req.LowSpaceWarnGB

@@ -1,6 +1,10 @@
 package fuseview
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestManagerProbeAndGracefulDegrade(t *testing.T) {
 	mgr := NewManager()
@@ -21,6 +25,18 @@ func TestManagerProbeAndGracefulDegrade(t *testing.T) {
 	}
 	if _, err := mgr.ArmRestore("a1", t.TempDir(), "111111111111", "aabbccddeeff", "../bad", t.TempDir()); err == nil {
 		t.Fatal("expected invalid snapshotName rejected")
+	}
+	if _, err := mgr.ArmRestore("a1", t.TempDir(), "111111111111", "aabbccddeeff", "snap1", filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("expected missing sourcePath rejected")
+	}
+	if n := mgr.StopAccount("a1", t.TempDir()); n != 0 {
+		t.Fatalf("expected 0 mounts stopped, got %d", n)
+	}
+	// Shutdown cleans active.json if present
+	acctDir := t.TempDir()
+	restoreRoot := filepath.Join(acctDir, "backups", ".restore")
+	if err := os.MkdirAll(restoreRoot, 0o755); err != nil {
+		t.Fatal(err)
 	}
 	mgr.Shutdown()
 }

@@ -318,6 +318,11 @@ func ScanAccount(accountID, accountBackupDir string) []Snapshot {
 			}
 			albumPath := filepath.Join(devPath, sub.Name())
 			size, count, mod := dirStats(albumPath)
+			if mod.IsZero() {
+				if fi, err := sub.Info(); err == nil {
+					mod = fi.ModTime()
+				}
+			}
 			out = append(out, Snapshot{
 				ID:         fmt.Sprintf("%s/%s/%s", accountID, devEntry.Name(), sub.Name()),
 				AccountID:  accountID,

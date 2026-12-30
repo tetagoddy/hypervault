@@ -33,6 +33,7 @@ from hypervault_engine.framing import (
     LOGI_SYNC_INFO,
     NETWORKING_SERVICE_NAME,
     PHYS_SYNC_REQ,
+    PHYS_SYNC_RESP,
     AuthHandshakeFrame,
     DeviceInfo,
     LogiConnFrame,
@@ -367,3 +368,82 @@ def test_full_hyperos4_loopback_handshake_and_dfs_rpc(tmp_path):
     finally:
         sock.close()
         server.stop()
+
+
+def test_engine_controller_udp_no_deadlock_and_live_rename(tmp_path, monkeypatch) -> None:
+    """First UDP packet via EngineController._on_udp_event must NOT deadlock on peer_summaries()."""
+    from cryptography import x509
+    from hypervault_engine import ipc as ipc_mod
+    from hypervault_engine.passport import PassportSession, save_encrypted_session
+
+    ca_cert, ca_key = _make_shared_ca()
+    ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM)
+
+    ctrl = ipc_mod.EngineController(
+        {
+            "account_id": "acct-nodeadlock",
+            "data_dir": str(tmp_path / "data"),
+            "backup_root": str(tmp_path / "backups"),
+            "kcp_port": 0,
+            "host_ip": "127.0.0.1",
+            "display_name": "Initial NAS",
+            "smb_user": "hypervault",
+            "smb_password": "pw",
+            "smb_port": 1446,
+        }
+    )
+    uid = "99887766"
+    nas_der, nas_key = make_leaf_with_ca(ca_cert, ca_key, uid, ctrl._identity.device_digest, 20)
+    ctrl._identity.private_key = nas_key
+    ctrl._identity.cert2_pem = ca_pem
+    ctrl._identity.cert3_pem = x509.load_der_x509_certificate(nas_der).public_bytes(serialization.Encoding.PEM)
+    sess = PassportSession(
+        user_id=uid,
+        c_user_id="c9988",
+        pass_token="pt",
+        ssecurity="c3NlYw==",
+        service_token="st",
+        device_id="dev1234567890abcdef",
+        obtained_at=int(time.time()),
+    )
+    save_encrypted_session(ctrl.session_path, sess, ctrl._master_key)
+    ctrl._session = sess
+
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(ctrl, "emit", lambda ev, data=None: events.append((ev, data or {})))
+    monkeypatch.setattr(ipc_mod.MdnsAdvertiser, "start", lambda self: None)
+    monkeypatch.setattr(ipc_mod.MdnsAdvertiser, "stop", lambda self: None)
+    monkeypatch.setattr(ipc_mod.MdnsAdvertiser, "update", lambda self, **kw: None)
+
+    ctrl._start_network()
+    assert ctrl._udp is not None
+    addr = ("127.0.0.1", ctrl._udp.kcp_port)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setblocking(False)
+    try:
+        kcp = KcpSession(conv=KCP_CONV)
+        dec = MeshDecoder()
+        phone_did = b"\x22" * 32
+        sync_req = MiConnectFrame(
+            version=0,
+            physical=PhysConnFrame(
+                connection_id=77,
+                frame_type=PHYS_SYNC_REQ,
+                sync_request=SyncRequest(
+                    timestamp_ms=int(time.time() * 1000),
+                    device=DeviceInfo(device_id=phone_did, name="Xiaomi 17 Pro Max", os_version="OS4.0"),
+                    peer_connection_id=77,
+                ),
+            ),
+        )
+        frames = _exchange(sock, kcp, dec, addr, encode_mesh(DATA_TYPE_CONTROL, sync_req.encode()))
+        resp_mc = MiConnectFrame.decode(frames[0].payload)
+        assert resp_mc.physical is not None and resp_mc.physical.frame_type == PHYS_SYNC_RESP
+        assert any(ev == "status" and len(d.get("peers", [])) == 1 for ev, d in events)
+
+        ctrl.handle_command({"cmd": "update_settings", "display_name": "Renamed NAS"})
+        assert ctrl._udp.display_name == "Renamed NAS"
+    finally:
+        sock.close()
+        ctrl._stop_network()

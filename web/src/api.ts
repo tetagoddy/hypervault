@@ -244,6 +244,15 @@ export interface LogEntry {
   data?: Record<string, unknown>;
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 export async function apiFetch<T>(url: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
@@ -258,7 +267,7 @@ export async function apiFetch<T>(url: string, opts?: RequestInit): Promise<T> {
     } catch {
       // ignore non-json body
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status);
   }
   return res.json() as Promise<T>;
 }

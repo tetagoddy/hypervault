@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import { Copy, Loader2, RefreshCw, X } from 'lucide-react';
 import { AccountView, apiFetch, copyToClipboard } from '../api';
@@ -20,52 +20,79 @@ export function QRModal({
   const [leftSec, setLeftSec] = useState(totalSec);
   const [refreshing, setRefreshing] = useState(false);
 
+  const onSnapshotRef = useRef(onAccountSnapshot);
+  onSnapshotRef.current = onAccountSnapshot;
+  const onCancelRef = useRef(onCancel);
+  onCancelRef.current = onCancel;
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const accountId = account?.id;
+
   // Fast 600ms polling while QR modal is open so QR image & scan state appear instantaneously
   useEffect(() => {
-    if (!account) return;
+    if (!accountId) return;
     let stopped = false;
+    let inFlight = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
     const poll = async () => {
+      if (stopped || inFlight) return;
+      inFlight = true;
       try {
-        const fresh = await apiFetch<AccountView>(`/api/v1/accounts/${account.id}`);
+        const fresh = await apiFetch<AccountView>(`/api/v1/accounts/${accountId}`);
         if (!stopped) {
-          onAccountSnapshot(fresh);
-          if (fresh.qr.loginUrl || fresh.qr.qrUrl || fresh.qr.state === 'failed') {
+          onSnapshotRef.current(fresh);
+          if (fresh.qr.loginUrl || fresh.qr.qrUrl || fresh.qr.state === 'failed' || fresh.qr.state === 'confirmed') {
             setRefreshing(false);
+            if (refreshTimerRef.current) {
+              clearTimeout(refreshTimerRef.current);
+              refreshTimerRef.current = null;
+            }
+          }
+          if (fresh.qr.state === 'confirmed') {
+            stopped = true;
+            if (timer) clearInterval(timer);
           }
         }
       } catch {
         // ignore transient poll errors
+      } finally {
+        inFlight = false;
       }
     };
     void poll();
-    const timer = setInterval(() => void poll(), 600);
+    timer = setInterval(() => void poll(), 600);
     return () => {
       stopped = true;
-      clearInterval(timer);
+      if (timer) clearInterval(timer);
+      if (refreshTimerRef.current) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
     };
-  }, [account?.id, onAccountSnapshot]);
+  }, [accountId]);
 
   useEffect(() => {
-    if (!account) return;
-    setLeftSec(account.qr.expiresSeconds || 300);
-  }, [account?.id, account?.qr.loginUrl, account?.qr.expiresSeconds]);
+    if (!accountId) return;
+    setLeftSec(account?.qr.expiresSeconds || 300);
+  }, [accountId, account?.qr.loginUrl, account?.qr.expiresSeconds]);
 
   useEffect(() => {
-    if (!account || account.qr.state !== 'waiting') return;
+    if (!accountId || account?.qr.state !== 'waiting') return;
     const t = setInterval(() => {
       setLeftSec((s) => (s > 0 ? s - 1 : 0));
     }, 1000);
     return () => clearInterval(t);
-  }, [account?.id, account?.qr.state]);
+  }, [accountId, account?.qr.state]);
 
   useEffect(() => {
-    if (!account) return;
+    if (!accountId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') void onCancel(account.id);
+      if (e.key === 'Escape') void onCancelRef.current(accountId);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [account, onCancel]);
+  }, [accountId]);
 
   if (!account) return null;
 
@@ -124,8 +151,12 @@ export function QRModal({
             disabled={refreshing}
             onClick={async () => {
               setRefreshing(true);
+              if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
               await onRetry(account.id);
-              setTimeout(() => setRefreshing(false), 4000);
+              refreshTimerRef.current = setTimeout(() => {
+                setRefreshing(false);
+                refreshTimerRef.current = null;
+              }, 4000);
             }}
           >
             <RefreshCw size={12} className={refreshing ? 'hv-spin' : ''} /> 刷新二维码

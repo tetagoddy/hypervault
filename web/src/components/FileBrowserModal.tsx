@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Archive, ArrowLeft, Download, Eye, FileText, Folder, Image as ImageIcon, RefreshCw, Search, X } from 'lucide-react';
 import { apiFetch, FileEntry, formatBytes, formatRelativeTime } from '../api';
 
@@ -32,6 +32,11 @@ export function FileBrowserModal({
   const [previewFile, setPreviewFile] = useState<FileEntry | null>(null);
   const [previewText, setPreviewText] = useState<string>('');
   const [previewErr, setPreviewErr] = useState<string>('');
+  const [previewLoading, setPreviewLoading] = useState(false);
+
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const previewReqRef = useRef(0);
 
   const loadDir = async (accountId: string, rel: string) => {
     setLoading(true);
@@ -55,26 +60,29 @@ export function FileBrowserModal({
     setPreviewFile(null);
     setPreviewText('');
     setPreviewErr('');
+    setPreviewLoading(false);
     void loadDir(context.accountId, context.rootRel);
   }, [context]);
 
   useEffect(() => {
     if (!context) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [context, onClose]);
+  }, [context]);
 
   const openPreview = async (f: FileEntry) => {
     if (!context) return;
     const kind = isPreviewable(f.name);
     if (!kind) return;
+    const reqId = ++previewReqRef.current;
     setPreviewFile(f);
     setPreviewText('');
     setPreviewErr('');
     if (kind === 'text') {
+      setPreviewLoading(true);
       try {
         const res = await fetch(
           `/api/v1/backups/preview?accountId=${encodeURIComponent(context.accountId)}&path=${encodeURIComponent(f.relPath)}`,
@@ -83,9 +91,18 @@ export function FileBrowserModal({
         if (!res.ok) {
           throw new Error(`预览失败 (${res.status})`);
         }
-        setPreviewText(await res.text());
+        const txt = await res.text();
+        if (previewReqRef.current === reqId) {
+          setPreviewText(txt);
+        }
       } catch (e: unknown) {
-        setPreviewErr(e instanceof Error ? e.message : '预览失败');
+        if (previewReqRef.current === reqId) {
+          setPreviewErr(e instanceof Error ? e.message : '预览失败');
+        }
+      } finally {
+        if (previewReqRef.current === reqId) {
+          setPreviewLoading(false);
+        }
       }
     }
   };
@@ -270,8 +287,10 @@ export function FileBrowserModal({
               />
             ) : previewErr ? (
               <div className="stat-sub" style={{ color: 'var(--danger)' }}>{previewErr}</div>
+            ) : previewLoading ? (
+              <pre className="preview-text mono">读取中...</pre>
             ) : (
-              <pre className="preview-text mono">{previewText || '读取中...'}</pre>
+              <pre className="preview-text mono">{previewText === '' ? '（空文件）' : previewText}</pre>
             )}
           </div>
         </div>

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Copy, CheckCircle2, Smartphone } from 'lucide-react';
 import { copyToClipboard, Page } from '../api';
 
@@ -23,6 +23,13 @@ export function ConnectGuide({
 }) {
   const ready = hasAccount && hasAuthenticated && hasSnapshots;
   const [expanded, setExpanded] = useState(!ready);
+  const userToggledRef = useRef(false);
+
+  useEffect(() => {
+    if (!userToggledRef.current) {
+      setExpanded(!ready);
+    }
+  }, [ready]);
 
   const handleCopyIp = async () => {
     const ok = await copyToClipboard(hostIp);
@@ -36,7 +43,13 @@ export function ConnectGuide({
           <Smartphone size={16} style={{ color: 'var(--accent-text)' }} />
           <span style={{ fontSize: 13 }}>手机连接提示：进入手机「设置 → 我的设备 → 备份与恢复 → 智能存储」即可选择此 NAS。</span>
         </div>
-        <button className="btn btn-ghost btn-sm" onClick={() => setExpanded(true)}>
+        <button
+          className="btn btn-ghost btn-sm"
+          onClick={() => {
+            userToggledRef.current = true;
+            setExpanded(true);
+          }}
+        >
           查看步骤 <ChevronDown size={14} />
         </button>
       </div>
@@ -55,7 +68,13 @@ export function ConnectGuide({
             <Copy size={12} /> <span className="mono">{hostIp}</span>
           </button>
           {ready && (
-            <button className="btn btn-ghost btn-sm" onClick={() => setExpanded(false)}>
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                userToggledRef.current = true;
+                setExpanded(false);
+              }}
+            >
               收起 <ChevronUp size={14} />
             </button>
           )}

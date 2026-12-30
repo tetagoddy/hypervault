@@ -45,17 +45,21 @@ export function AccountsPage({
     }
   }, [autoQRId, onClearAutoQR]);
 
+  const qrId = qrAccount?.id;
+  const qrState = qrAccount?.qr.state;
+  const qrLabel = qrAccount?.label;
+
   useEffect(() => {
-    if (qrAccount && qrAccount.qr.state === 'confirmed') {
+    if (qrId && qrState === 'confirmed') {
       const t = setTimeout(() => {
         setQrAccountId(null);
         setQrOverride(null);
-        notify('ok', `账号 ${qrAccount.label} 授权成功`);
+        notify('ok', `账号 ${qrLabel || ''} 授权成功`);
         void onRefresh();
       }, 900);
       return () => clearTimeout(t);
     }
-  }, [qrAccount, notify, onRefresh]);
+  }, [qrId, qrState, qrLabel, notify, onRefresh]);
 
   useEffect(() => {
     if (!editTarget) return;
@@ -326,7 +330,7 @@ export function AccountsPage({
 
       <QRModal
         account={qrAccount}
-        onAccountSnapshot={(fresh) => setQrOverride(fresh)}
+        onAccountSnapshot={setQrOverride}
         onRetry={startQR}
         onCancel={cancelQR}
         notify={notify}

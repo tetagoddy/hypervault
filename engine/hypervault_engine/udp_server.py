@@ -140,15 +140,40 @@ class HyperVaultUdpServer:
         self._key_cache = VerifiedKeyCache()
         self._next_logical_id = 1
         self._next_channel_id = 100
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._defer_depth = 0
+        self._deferred_events: List[Tuple[str, dict]] = []
+        self._rpc_out_lock = threading.Lock()
+        self._pending_rpc_out: List[Tuple[Tuple[str, int], int, bytes]] = []
         self._started_ms = int(time.monotonic() * 1000)
 
     def _emit(self, event: str, data: dict) -> None:
+        if self._defer_depth > 0:
+            self._deferred_events.append((event, data))
+            return
         if self._on_event:
             try:
                 self._on_event(event, data)
             except Exception:
                 pass
+
+    def _flush_deferred_events(self) -> None:
+        while self._deferred_events:
+            batch = self._deferred_events[:]
+            self._deferred_events.clear()
+            for ev, data in batch:
+                if self._on_event:
+                    try:
+                        self._on_event(ev, data)
+                    except Exception:
+                        pass
+
+    def update_identity_meta(self, *, display_name: Optional[str] = None, state_version: Optional[int] = None) -> None:
+        with self._lock:
+            if display_name is not None:
+                self.display_name = display_name
+            if state_version is not None:
+                self.state_version = state_version
 
     def _intermediates(self) -> List[x509.Certificate]:
         if self.identity.cert2_pem:
@@ -376,7 +401,7 @@ class HyperVaultUdpServer:
             peer_ip=peer.addr[0],
             server_channel_id=ls.server_channel_id,
             trans_key=req.trans_key,
-            packet_handler=rpc.handle_npacket,
+            async_packet_handler=rpc.handle_npacket_async,
             on_event=self._on_event,
         )
         ep.start()
@@ -546,7 +571,14 @@ class HyperVaultUdpServer:
                     self._send_user_payload(peer, ls, out)
                 elif cf.protocol_type == PROTO_EXTERNAL_DATA and ls.rpc_service is not None:
                     _dst, npkt = decode_external_data(cf.payload)
-                    for rep in ls.rpc_service.handle_npacket(npkt):
+                    peer_addr = peer.addr
+                    local_id = ls.local_id
+
+                    def _enqueue_rpc_reply(rep_pkt: bytes) -> None:
+                        with self._rpc_out_lock:
+                            self._pending_rpc_out.append((peer_addr, local_id, rep_pkt))
+
+                    for rep in ls.rpc_service.handle_npacket_async(npkt, _enqueue_rpc_reply):
                         ext = encode_external_data(ls.peer_channel_id or 1, rep)
                         out = encode_channel_frame(PROTO_EXTERNAL_DATA, ext)
                         self._send_user_payload(peer, ls, out)
@@ -555,32 +587,37 @@ class HyperVaultUdpServer:
 
     def _process_datagram(self, addr: Tuple[str, int], data: bytes) -> None:
         with self._lock:
-            peer = self._peers.get(addr)
-            if peer is None:
-                peer = PeerState(addr=addr)
-                self._peers[addr] = peer
-                self._emit("peer_started", {"ip": addr[0], "port": addr[1]})
-            peer.last_seen = time.time()
-            msgs = peer.kcp.input(data)
-            for msg in msgs:
-                try:
-                    frames = peer.decoder.feed(msg)
-                except Exception as exc:
-                    self._emit("mesh_error", {"error": str(exc)})
-                    continue
-                for mf in frames:
-                    if mf.data_type == DATA_TYPE_CONTROL:
-                        try:
-                            mc = MiConnectFrame.decode(mf.payload)
-                        except Exception as exc:
-                            self._emit("netbus_decode_error", {"error": str(exc)})
-                            continue
-                        if mc.physical is not None:
-                            self._handle_physical(peer, mc.physical)
-                        for lf in mc.logical:
-                            self._handle_logical(peer, lf)
-                    elif mf.data_type in (DATA_TYPE_ENCRYPTED_PAYLOAD, DATA_TYPE_FLAGGED_PAYLOAD):
-                        self._handle_user_payload(peer, mf.data_type, mf.payload)
+            self._defer_depth += 1
+            try:
+                peer = self._peers.get(addr)
+                if peer is None:
+                    peer = PeerState(addr=addr)
+                    self._peers[addr] = peer
+                    self._emit("peer_started", {"ip": addr[0], "port": addr[1]})
+                peer.last_seen = time.time()
+                msgs = peer.kcp.input(data)
+                for msg in msgs:
+                    try:
+                        frames = peer.decoder.feed(msg)
+                    except Exception as exc:
+                        self._emit("mesh_error", {"error": str(exc)})
+                        continue
+                    for mf in frames:
+                        if mf.data_type == DATA_TYPE_CONTROL:
+                            try:
+                                mc = MiConnectFrame.decode(mf.payload)
+                            except Exception as exc:
+                                self._emit("netbus_decode_error", {"error": str(exc)})
+                                continue
+                            if mc.physical is not None:
+                                self._handle_physical(peer, mc.physical)
+                            for lf in mc.logical:
+                                self._handle_logical(peer, lf)
+                        elif mf.data_type in (DATA_TYPE_ENCRYPTED_PAYLOAD, DATA_TYPE_FLAGGED_PAYLOAD):
+                            self._handle_user_payload(peer, mf.data_type, mf.payload)
+            finally:
+                self._defer_depth -= 1
+        self._flush_deferred_events()
 
     def _run(self) -> None:
         assert self._sock is not None
@@ -597,8 +634,20 @@ class HyperVaultUdpServer:
                     return
                 self._process_datagram(addr, data)
 
+            with self._rpc_out_lock:
+                rpc_replies = self._pending_rpc_out[:]
+                self._pending_rpc_out.clear()
+
             expired_ips: List[str] = []
             with self._lock:
+                for p_addr, lid, rep_pkt in rpc_replies:
+                    peer = self._peers.get(p_addr)
+                    if peer is not None:
+                        ls = peer.logical.get(lid)
+                        if ls is not None and ls.cipher is not None:
+                            ext = encode_external_data(ls.peer_channel_id or 1, rep_pkt)
+                            out = encode_channel_frame(PROTO_EXTERNAL_DATA, ext)
+                            self._send_user_payload(peer, ls, out)
                 if now_wall - last_prune >= 5.0:
                     last_prune = now_wall
                     stale = [a for a, p in self._peers.items() if now_wall - p.last_seen > 90.0]
