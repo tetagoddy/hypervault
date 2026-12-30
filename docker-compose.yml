@@ -1,0 +1,30 @@
+name: hypervault
+
+# Synology DSM 7.x / Linux host-network deployment (parallel-safe defaults)
+services:
+  hypervault:
+    image: hypervault:0.1.0
+    container_name: hypervault
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 30s
+    devices:
+      - /dev/fuse:/dev/fuse
+    cap_add:
+      - SYS_ADMIN
+    environment:
+      PUID: "1026"
+      PGID: "100"
+      WEB_PORT: "8868"
+      KCP_PORT_BASE: "49521"
+      SMB_PORT_BASE: "1446"
+      SMB_INNER_BASE: "24460"
+      DISPLAY_NAME: "HyperVault NAS"
+      # Optional initial web basic auth password (empty = LAN-only without login)
+      WEB_USER: "admin"
+      WEB_PASSWORD: ""
+      WEB_ALLOW: "127.0.0.1/32 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ::1/128"
+      TZ: Asia/Shanghai
+    volumes:
+      - /volume1/docker/hypervault/data:/data
+      - /volume1/docker/hypervault/backups:/backups

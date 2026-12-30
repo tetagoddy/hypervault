@@ -1,0 +1,590 @@
+"""UDP KCP server tying Layers 3-6 together for one Xiaomi account."""
+
+from __future__ import annotations
+
+import hashlib
+import secrets
+import socket
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Tuple
+
+from cryptography import x509
+
+from .auth import (
+    AccountPairServer,
+    AuthError,
+    ConnectionCipher,
+    VerifiedKeyCache,
+    build_uid_feature,
+    verify_uid_feature,
+)
+from .cloud_pki import DeviceIdentity
+from .dfs_rpc import DfsRpcService
+from .dfs_transport import (
+    DFS_LOGICAL_SERVICE,
+    FILE_LOGICAL_SERVICE,
+    PROTO_EXTERNAL_DATA,
+    PROTO_REQUEST_PEER_PORT,
+    PROTO_RESPONSE_PEER_PORT,
+    DfsDataEndpoint,
+    PeerPortRequest,
+    PeerPortResponse,
+    UserInfo,
+    decode_channel_frame,
+    decode_external_data,
+    encode_channel_frame,
+    encode_external_data,
+    encode_rpc_user_info,
+)
+from .framing import (
+    DATA_TYPE_CONTROL,
+    DATA_TYPE_ENCRYPTED_PAYLOAD,
+    DATA_TYPE_FLAGGED_PAYLOAD,
+    ENCRYPTED_CONTROL_TYPES,
+    LOGI_AUTH_HANDSHAKE,
+    LOGI_DISCONNECT,
+    LOGI_REQUEST,
+    LOGI_RESPONSE,
+    LOGI_RESPONSE_ACK,
+    LOGI_SYNC_INFO,
+    NETWORKING_SERVICE_NAME,
+    PHYS_DISCONNECT_REQ,
+    PHYS_DISCONNECT_RESP,
+    PHYS_KEEPALIVE_REQ,
+    PHYS_KEEPALIVE_RESP,
+    PHYS_SYNC_REQ,
+    PHYS_SYNC_RESP,
+    AuthHandshakeFrame,
+    DeviceInfo,
+    KeepAlive,
+    LogiConnFrame,
+    LogiConnInnerFrame,
+    LogiResponse,
+    MeshDecoder,
+    MiConnectFrame,
+    PeerMetadata,
+    PhysConnFrame,
+    SyncInfo,
+    SyncResponse,
+    build_account_group_proof,
+    build_networking_reply,
+    build_trusted_device_info,
+    encode_mesh,
+    pack_logical_payload,
+    parse_networking_envelope,
+    unpack_logical_payload,
+)
+from .kcp import KCP_CONV, KcpSession
+from .storage_adapter import StorageAdapter
+
+
+@dataclass
+class LogicalSession:
+    local_id: int
+    remote_id: int
+    logical_conn_id: int
+    service_name: str = ""
+    auth_server: Optional[AccountPairServer] = None
+    cipher: Optional[ConnectionCipher] = None
+    authenticated: bool = False
+    peer_channel_id: int = 0
+    server_channel_id: int = 0
+    dfs_endpoint: Optional[DfsDataEndpoint] = None
+    rpc_service: Optional[DfsRpcService] = None
+
+
+@dataclass
+class PeerState:
+    addr: Tuple[str, int]
+    peer_conn_id: int = 0
+    local_conn_id: int = 1
+    kcp: KcpSession = field(default_factory=lambda: KcpSession(conv=KCP_CONV))
+    decoder: MeshDecoder = field(default_factory=MeshDecoder)
+    logical: Dict[int, LogicalSession] = field(default_factory=dict)
+    metadata: PeerMetadata = field(default_factory=PeerMetadata)
+    last_seen: float = field(default_factory=time.time)
+    authenticated: bool = False
+
+
+class HyperVaultUdpServer:
+    """Single-account KCP/Netbus/AccountPair/DFS listener."""
+
+    def __init__(
+        self,
+        *,
+        host_ip: str,
+        kcp_port: int,
+        user_id: str,
+        identity: DeviceIdentity,
+        display_name: str,
+        storage: StorageAdapter,
+        state_version: int = 1,
+        on_event: Optional[Callable[[str, dict], None]] = None,
+    ) -> None:
+        self.host_ip = host_ip
+        self.kcp_port = kcp_port
+        self.user_id = user_id
+        self.identity = identity
+        self.display_name = display_name
+        self.storage = storage
+        self.state_version = state_version
+        self._on_event = on_event
+
+        self._sock: Optional[socket.socket] = None
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._peers: Dict[Tuple[str, int], PeerState] = {}
+        self._key_cache = VerifiedKeyCache()
+        self._next_logical_id = 1
+        self._next_channel_id = 100
+        self._lock = threading.Lock()
+
+    def _emit(self, event: str, data: dict) -> None:
+        if self._on_event:
+            try:
+                self._on_event(event, data)
+            except Exception:
+                pass
+
+    def _intermediates(self) -> List[x509.Certificate]:
+        if self.identity.cert2_pem:
+            return [x509.load_pem_x509_certificate(self.identity.cert2_pem)]
+        return []
+
+    def _own_device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            device_id=self.identity.device_digest,
+            has_account=True,
+            account_id=hashlib.sha256(self.user_id.encode("utf-8")).digest(),
+            device_type=self.identity.device_type,
+            name=self.display_name,
+            os_version="1.0",
+            lyra_version="1.0",
+        )
+
+    def _own_trusted_info(self) -> bytes:
+        group_proof = b""
+        c3 = self.identity.cert3_der
+        if c3:
+            group_proof = build_account_group_proof(self.identity.private_key, c3)
+        return build_trusted_device_info(
+            device_name=self.display_name,
+            device_digest=self.identity.device_digest,
+            account_uid=self.user_id,
+            kcp_port=self.kcp_port,
+            host_ip=self.host_ip,
+            uni_did=self.identity.uni_did,
+            state_version=self.state_version,
+            trusted_group_info=group_proof,
+        )
+
+    def peer_summaries(self) -> List[dict]:
+        with self._lock:
+            out = []
+            for p in self._peers.values():
+                out.append(
+                    {
+                        "ip": p.addr[0],
+                        "port": p.addr[1],
+                        "deviceId": p.metadata.device_id_short or f"{p.peer_conn_id:x}",
+                        "name": p.metadata.device_name or p.metadata.market_name or "HyperOS Phone",
+                        "marketName": p.metadata.market_name,
+                        "model": p.metadata.model_name,
+                        "osVersion": p.metadata.os_version,
+                        "authenticated": p.authenticated,
+                        "lastSeen": int(p.last_seen),
+                    }
+                )
+            return out
+
+    def start(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("0.0.0.0", self.kcp_port))
+        sock.setblocking(False)
+        self._sock = sock
+        self.kcp_port = sock.getsockname()[1]
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name=f"hv-kcp-{self.kcp_port}", daemon=True)
+        self._thread.start()
+        self._emit("listener_started", {"host": self.host_ip, "kcpPort": self.kcp_port})
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        with self._lock:
+            for p in self._peers.values():
+                for ls in p.logical.values():
+                    if ls.dfs_endpoint:
+                        ls.dfs_endpoint.stop()
+                    if ls.rpc_service:
+                        ls.rpc_service.close()
+            self._peers.clear()
+        if self._sock:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        self._emit("listener_stopped", {"kcpPort": self.kcp_port})
+
+    def _send_frame(self, peer: PeerState, frame: MiConnectFrame) -> None:
+        peer.kcp.send(encode_mesh(DATA_TYPE_CONTROL, frame.encode()))
+
+    def _send_logical(self, peer: PeerState, ls: LogicalSession, inner: LogiConnInnerFrame) -> None:
+        raw = inner.encode()
+        encrypt = bool(ls.cipher and inner.frame_type in ENCRYPTED_CONTROL_TYPES)
+        if encrypt:
+            assert ls.cipher is not None
+            raw = ls.cipher.encrypt(raw)
+        lf = LogiConnFrame(
+            local_id=ls.local_id,
+            remote_id=ls.remote_id,
+            logical_connection_id=ls.logical_conn_id,
+            encrypted=encrypt,
+            inner_wire=raw,
+        )
+        self._send_frame(peer, MiConnectFrame(version=0, logical=[lf]))
+
+    def _send_user_payload(self, peer: PeerState, ls: LogicalSession, payload: bytes) -> None:
+        assert ls.cipher is not None
+        wire = pack_logical_payload(
+            DATA_TYPE_ENCRYPTED_PAYLOAD,
+            ls.remote_id & 0xFF,
+            payload,
+            encrypt_fn=ls.cipher.encrypt,
+            encrypted=True,
+        )
+        peer.kcp.send(encode_mesh(DATA_TYPE_ENCRYPTED_PAYLOAD, wire))
+
+    def _handle_physical(self, peer: PeerState, pf: PhysConnFrame) -> None:
+        if pf.frame_type == PHYS_SYNC_REQ and pf.sync_request is not None:
+            peer.peer_conn_id = pf.connection_id
+            if pf.sync_request.device:
+                dev = pf.sync_request.device
+                if dev.name:
+                    peer.metadata.device_name = dev.name
+                if dev.os_version:
+                    peer.metadata.os_version = dev.os_version
+                if dev.device_id:
+                    peer.metadata.device_id_short = dev.device_id[:4].hex().lower()
+            resp = SyncResponse(
+                timestamp_ms=int(time.time() * 1000),
+                device=self._own_device_info(),
+                peer_connection_id=pf.connection_id,
+                status=0,
+            )
+            self._send_frame(
+                peer,
+                MiConnectFrame(
+                    version=0,
+                    physical=PhysConnFrame(
+                        connection_id=peer.local_conn_id,
+                        frame_type=PHYS_SYNC_RESP,
+                        sync_response=resp,
+                    ),
+                ),
+            )
+            self._emit("peer_synced", {"ip": peer.addr[0], "osVersion": peer.metadata.os_version})
+        elif pf.frame_type == PHYS_KEEPALIVE_REQ and pf.keep_alive_request is not None:
+            ka = KeepAlive(
+                timestamp_ms=int(time.time() * 1000),
+                flag=pf.keep_alive_request.flag,
+                peer_timestamp_ms=pf.keep_alive_request.timestamp_ms,
+            )
+            self._send_frame(
+                peer,
+                MiConnectFrame(
+                    version=0,
+                    physical=PhysConnFrame(
+                        connection_id=peer.local_conn_id,
+                        frame_type=PHYS_KEEPALIVE_RESP,
+                        keep_alive_response=ka,
+                    ),
+                ),
+            )
+        elif pf.frame_type == PHYS_DISCONNECT_REQ:
+            self._send_frame(
+                peer,
+                MiConnectFrame(
+                    version=0,
+                    physical=PhysConnFrame(
+                        connection_id=peer.local_conn_id,
+                        frame_type=PHYS_DISCONNECT_RESP,
+                        disconnect_ts=int(time.time() * 1000),
+                    ),
+                ),
+            )
+
+    def _get_or_create_logical(self, peer: PeerState, lf: LogiConnFrame) -> LogicalSession:
+        for ls in peer.logical.values():
+            if ls.remote_id == lf.local_id and ls.local_id == lf.remote_id:
+                return ls
+        if lf.remote_id in peer.logical:
+            return peer.logical[lf.remote_id]
+        lid = self._next_logical_id
+        self._next_logical_id = 1 if self._next_logical_id >= 254 else self._next_logical_id + 1
+        ls = LogicalSession(
+            local_id=lid,
+            remote_id=lf.local_id,
+            logical_conn_id=lf.logical_connection_id,
+        )
+        peer.logical[lid] = ls
+        return ls
+
+    def _start_dfs_endpoint(self, peer: PeerState, ls: LogicalSession, req: PeerPortRequest) -> PeerPortResponse:
+        if ls.dfs_endpoint is not None:
+            ls.dfs_endpoint.stop()
+        if ls.rpc_service is not None:
+            ls.rpc_service.close()
+
+        ls.peer_channel_id = req.client_channel_id
+        self._next_channel_id += 1
+        ls.server_channel_id = self._next_channel_id
+
+        rpc = DfsRpcService(
+            server_did_short=self.identity.did_short,
+            smb_info_provider=self.storage.samba_info,
+            path_info_provider=lambda pid: self.storage.path_info(pid, peer.metadata.market_name),
+            exists_provider=self.storage.exists,
+            remove_provider=self.storage.remove_metadata,
+            checksum_provider=self.storage.file_md5,
+            on_event=self._on_event,
+        )
+        ep = DfsDataEndpoint(
+            host_ip=self.host_ip,
+            peer_ip=peer.addr[0],
+            server_channel_id=ls.server_channel_id,
+            trans_key=req.trans_key,
+            packet_handler=rpc.handle_npacket,
+            on_event=self._on_event,
+        )
+        ep.start()
+        ls.rpc_service = rpc
+        ls.dfs_endpoint = ep
+        return PeerPortResponse(
+            client_channel_id=req.client_channel_id,
+            server_channel_id=ls.server_channel_id,
+            port=ep.port,
+            status=0,
+            user_security_key=req.user_security_key,
+        )
+
+    def _handle_logical(self, peer: PeerState, lf: LogiConnFrame) -> None:
+        ls = self._get_or_create_logical(peer, lf)
+        inner_wire = lf.inner_wire
+        if lf.encrypted:
+            if not ls.cipher:
+                self._emit("logical_decrypt_error", {"reason": "no_cipher"})
+                return
+            try:
+                inner_wire = ls.cipher.decrypt(inner_wire)
+            except AuthError:
+                self._emit("logical_decrypt_error", {"reason": "bad_tag"})
+                return
+        inner = LogiConnInnerFrame.decode(inner_wire)
+
+        if inner.frame_type == LOGI_SYNC_INFO and inner.sync_info_wire:
+            si = SyncInfo.decode(inner.sync_info_wire)
+            if si.service_name:
+                ls.service_name = si.service_name
+            if si.uid_feature_wire and not verify_uid_feature(si.uid_feature_wire, self.user_id):
+                self._emit("account_mismatch_rejected", {"ip": peer.addr[0]})
+                self._send_logical(peer, ls, LogiConnInnerFrame(frame_type=LOGI_DISCONNECT, disconnect_status=1))
+                return
+            # Request fresh AccountPair if no valid cached ticket
+            if si.cached_inner_wire and self._key_cache.verify_cached(peer.metadata.device_id_short, si.cached_inner_wire):
+                self._emit("cached_key_verified", {"service": ls.service_name})
+            else:
+                fresh = SyncInfo(
+                    trust_level=si.trust_level,
+                    service_name=ls.service_name,
+                    uid_feature_wire=build_uid_feature(self.user_id),
+                )
+                self._send_logical(peer, ls, LogiConnInnerFrame(frame_type=LOGI_SYNC_INFO, sync_info_wire=fresh.encode()))
+            return
+
+        if inner.frame_type == LOGI_AUTH_HANDSHAKE and inner.auth_handshake is not None:
+            if ls.auth_server is None:
+                c3 = self.identity.cert3_der
+                if not c3:
+                    self._emit("auth_error", {"reason": "missing_local_cert3"})
+                    return
+                ls.auth_server = AccountPairServer(
+                    user_id=self.user_id,
+                    cert3_der=c3,
+                    private_key=self.identity.private_key,
+                    intermediates=self._intermediates(),
+                )
+            try:
+                reply_bytes = ls.auth_server.handle_frame(inner.auth_handshake.data)
+            except AuthError as exc:
+                self._emit("auth_failed", {"reason": str(exc)})
+                return
+            self._send_logical(
+                peer,
+                ls,
+                LogiConnInnerFrame(
+                    frame_type=LOGI_AUTH_HANDSHAKE,
+                    auth_handshake=AuthHandshakeFrame(key_index=inner.auth_handshake.key_index, data=reply_bytes),
+                ),
+            )
+            if ls.auth_server.complete and ls.auth_server.result is not None:
+                res = ls.auth_server.result
+                ls.cipher = ConnectionCipher(res.session_key)
+                ls.authenticated = True
+                peer.authenticated = True
+                if res.ticket_key:
+                    self._key_cache.remember(peer.metadata.device_id_short or res.peer_identity.peer_did, res.ticket_key)
+                self._emit("account_pair_complete", {"ip": peer.addr[0], "service": ls.service_name})
+            return
+
+        if inner.frame_type == LOGI_REQUEST and inner.request is not None:
+            ls.service_name = inner.request.service_name or ls.service_name
+            resp_priv = b""
+            if ls.service_name in (DFS_LOGICAL_SERVICE, FILE_LOGICAL_SERVICE) and inner.request.private_data:
+                try:
+                    uinfo = UserInfo.decode(inner.request.private_data)
+                    if uinfo.quick_peer_port_wire:
+                        ppr = PeerPortRequest.decode(uinfo.quick_peer_port_wire)
+                        ppresp = self._start_dfs_endpoint(peer, ls, ppr)
+                        resp_priv = encode_channel_frame(PROTO_RESPONSE_PEER_PORT, ppresp.encode())
+                    else:
+                        resp_priv = encode_rpc_user_info()
+                except Exception as exc:
+                    self._emit("dfs_request_error", {"error": str(exc)})
+            self._send_logical(
+                peer,
+                ls,
+                LogiConnInnerFrame(
+                    frame_type=LOGI_RESPONSE,
+                    response=LogiResponse(status=0, private_data=resp_priv),
+                ),
+            )
+            return
+
+        if inner.frame_type == LOGI_RESPONSE_ACK:
+            self._emit("logical_ready", {"service": ls.service_name})
+            return
+
+        if inner.frame_type == LOGI_DISCONNECT:
+            if ls.dfs_endpoint:
+                ls.dfs_endpoint.stop()
+            if ls.rpc_service:
+                ls.rpc_service.close()
+            peer.logical.pop(ls.local_id, None)
+
+    def _handle_user_payload(self, peer: PeerState, data_type: int, wire: bytes) -> None:
+        if not wire:
+            return
+        dest_id = wire[0]
+        ls = peer.logical.get(dest_id)
+        if ls is None or ls.cipher is None:
+            return
+        try:
+            _dest, body, _is_enc = unpack_logical_payload(
+                data_type,
+                wire,
+                expected_destination_id=dest_id,
+                decrypt_fn=ls.cipher.decrypt,
+            )
+        except Exception:
+            return
+
+        if ls.service_name == NETWORKING_SERVICE_NAME:
+            try:
+                _kind, meta = parse_networking_envelope(body)
+                if meta is not None:
+                    if meta.device_name:
+                        peer.metadata.device_name = meta.device_name
+                    if meta.market_name:
+                        peer.metadata.market_name = meta.market_name
+                    if meta.model_name:
+                        peer.metadata.model_name = meta.model_name
+                    if meta.os_version:
+                        peer.metadata.os_version = meta.os_version
+                    if meta.device_id_short:
+                        peer.metadata.device_id_short = meta.device_id_short
+                reply = build_networking_reply(self._own_trusted_info())
+                self._send_user_payload(peer, ls, reply)
+                self._emit("networking_sync_replied", {"ip": peer.addr[0]})
+            except Exception as exc:
+                self._emit("networking_sync_error", {"error": str(exc)})
+            return
+
+        if ls.service_name in (DFS_LOGICAL_SERVICE, FILE_LOGICAL_SERVICE):
+            try:
+                cf = decode_channel_frame(body)
+                if cf.protocol_type == PROTO_REQUEST_PEER_PORT:
+                    req = PeerPortRequest.decode(cf.payload)
+                    resp = self._start_dfs_endpoint(peer, ls, req)
+                    out = encode_channel_frame(
+                        PROTO_RESPONSE_PEER_PORT,
+                        resp.encode(),
+                        message_id=cf.message_id if cf.has_message_id else None,
+                    )
+                    self._send_user_payload(peer, ls, out)
+                elif cf.protocol_type == PROTO_EXTERNAL_DATA and ls.rpc_service is not None:
+                    _dst, npkt = decode_external_data(cf.payload)
+                    for rep in ls.rpc_service.handle_npacket(npkt):
+                        ext = encode_external_data(ls.peer_channel_id or 1, rep)
+                        out = encode_channel_frame(PROTO_EXTERNAL_DATA, ext)
+                        self._send_user_payload(peer, ls, out)
+            except Exception as exc:
+                self._emit("dfs_channel_error", {"error": str(exc)})
+
+    def _process_datagram(self, addr: Tuple[str, int], data: bytes) -> None:
+        with self._lock:
+            peer = self._peers.get(addr)
+            if peer is None:
+                peer = PeerState(addr=addr)
+                self._peers[addr] = peer
+                self._emit("peer_started", {"ip": addr[0], "port": addr[1]})
+            peer.last_seen = time.time()
+            msgs = peer.kcp.input(data)
+            for msg in msgs:
+                try:
+                    frames = peer.decoder.feed(msg)
+                except Exception as exc:
+                    self._emit("mesh_error", {"error": str(exc)})
+                    continue
+                for mf in frames:
+                    if mf.data_type == DATA_TYPE_CONTROL:
+                        try:
+                            mc = MiConnectFrame.decode(mf.payload)
+                        except Exception as exc:
+                            self._emit("netbus_decode_error", {"error": str(exc)})
+                            continue
+                        if mc.physical is not None:
+                            self._handle_physical(peer, mc.physical)
+                        for lf in mc.logical:
+                            self._handle_logical(peer, lf)
+                    elif mf.data_type in (DATA_TYPE_ENCRYPTED_PAYLOAD, DATA_TYPE_FLAGGED_PAYLOAD):
+                        self._handle_user_payload(peer, mf.data_type, mf.payload)
+
+    def _run(self) -> None:
+        assert self._sock is not None
+        started_ms = int(time.monotonic() * 1000)
+        while not self._stop.is_set():
+            now_ms = int(time.monotonic() * 1000) - started_ms
+            while True:
+                try:
+                    data, addr = self._sock.recvfrom(65535)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    return
+                self._process_datagram(addr, data)
+
+            with self._lock:
+                for peer in list(self._peers.values()):
+                    for dg in peer.kcp.update(now_ms):
+                        try:
+                            self._sock.sendto(dg, peer.addr)
+                        except OSError:
+                            pass
+            time.sleep(0.005)

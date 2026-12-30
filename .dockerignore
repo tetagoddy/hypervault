@@ -1,0 +1,17 @@
+.git
+.gitignore
+dist
+data
+backups
+web/node_modules
+web/dist
+backend/hypervault
+backend/internal/webui/dist
+engine/.venv
+engine/.pytest_cache
+engine/**/__pycache__
+engine/tests
+**/*.py[cod]
+**/*.log
+README*.md
+docs

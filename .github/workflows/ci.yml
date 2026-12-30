@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python-engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e "./engine[dev]"
+      - run: pytest -v engine/tests
+
+  web-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: cd web && npm install --no-audit --no-fund && npm run build
+
+  go-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: backend/go.sum
+      - run: |
+          mkdir -p backend/internal/webui/dist
+          echo '<html></html>' > backend/internal/webui/dist/index.html
+          cd backend && go test -v -race ./...
+      - run: cd backend && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+      - run: cd backend && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...

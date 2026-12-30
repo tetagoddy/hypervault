@@ -1,0 +1,46 @@
+"""CLI entrypoint for the HyperVault Python protocol engine."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from .ipc import EngineController
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="HyperVault clean-room protocol engine")
+    parser.add_argument("--account-id", required=True)
+    parser.add_argument("--data-dir", required=True)
+    parser.add_argument("--backup-root", required=True)
+    parser.add_argument("--kcp-port", type=int, default=49521)
+    parser.add_argument("--host-ip", default="")
+    parser.add_argument("--display-name", default="HyperVault NAS")
+    parser.add_argument("--smb-user", default="hypervault")
+    parser.add_argument("--smb-password", default="")
+    parser.add_argument("--smb-port", type=int, default=1446)
+    parser.add_argument("--paused", action="store_true")
+    parser.add_argument("--directed-target", action="append", default=[])
+    ns = parser.parse_args(argv)
+
+    ctrl = EngineController(
+        {
+            "account_id": ns.account_id,
+            "data_dir": ns.data_dir,
+            "backup_root": ns.backup_root,
+            "kcp_port": ns.kcp_port,
+            "host_ip": ns.host_ip,
+            "display_name": ns.display_name,
+            "smb_user": ns.smb_user,
+            "smb_password": ns.smb_password,
+            "smb_port": ns.smb_port,
+            "paused": ns.paused,
+            "directed_targets": ns.directed_target,
+        }
+    )
+    ctrl.run_stdio()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

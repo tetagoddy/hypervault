@@ -1,0 +1,342 @@
+"""Full loopback E2E test simulating a HyperOS 4.0 phone backing up to HyperVault."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import socket
+import time
+
+from cryptography.hazmat.primitives import serialization
+
+from hypervault_engine.auth import AccountPairClient, ConnectionCipher, build_uid_feature
+from hypervault_engine.cloud_pki import DeviceIdentity
+from hypervault_engine.dfs_rpc import decode_npacket, encode_npacket
+from hypervault_engine.dfs_transport import (
+    DFS_LOGICAL_SERVICE,
+    PROTO_REQUEST_PEER_PORT,
+    PROTO_RESPONSE_PEER_PORT,
+    PeerPortRequest,
+    PeerPortResponse,
+    decode_channel_frame,
+    decode_negotiation,
+    decrypt_data_packet,
+    encode_channel_frame,
+    encode_client_info,
+    encrypt_data_packet,
+)
+from hypervault_engine.framing import (
+    DATA_TYPE_CONTROL,
+    DATA_TYPE_ENCRYPTED_PAYLOAD,
+    LOGI_AUTH_HANDSHAKE,
+    LOGI_REQUEST,
+    LOGI_SYNC_INFO,
+    NETWORKING_SERVICE_NAME,
+    PHYS_SYNC_REQ,
+    AuthHandshakeFrame,
+    DeviceInfo,
+    LogiConnFrame,
+    LogiConnInnerFrame,
+    LogiRequest,
+    MeshDecoder,
+    MiConnectFrame,
+    PhysConnFrame,
+    SyncInfo,
+    SyncRequest,
+    build_networking_sync,
+    build_trusted_device_info,
+    encode_mesh,
+    pack_logical_payload,
+    parse_networking_envelope,
+    unpack_logical_payload,
+)
+from hypervault_engine.kcp import KCP_CONV, KcpSession
+from hypervault_engine.storage_adapter import StorageAdapter
+from hypervault_engine.udp_server import HyperVaultUdpServer
+from test_auth import _make_shared_ca, make_leaf_with_ca
+
+
+def _exchange(sock: socket.socket, kcp: KcpSession, dec: MeshDecoder, server_addr, send_bytes=None):
+    if send_bytes is not None:
+        kcp.send(send_bytes)
+    frames = []
+    start = int(time.monotonic() * 1000)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        now = int(time.monotonic() * 1000) - start
+        for dg in kcp.update(now):
+            sock.sendto(dg, server_addr)
+        try:
+            data, _ = sock.recvfrom(65535)
+            for msg in kcp.input(data):
+                frames.extend(dec.feed(msg))
+            if frames:
+                return frames
+        except BlockingIOError:
+            time.sleep(0.005)
+    raise AssertionError("timed out waiting for KCP/Mesh response")
+
+
+def test_full_hyperos4_loopback_handshake_and_dfs_rpc(tmp_path):
+    uid = "100007777"
+    ca_cert, ca_key = _make_shared_ca()
+    ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM)
+
+    nas_digest = b"\x11" * 32
+    nas_der, nas_key = make_leaf_with_ca(ca_cert, ca_key, uid, nas_digest, 20)
+    from cryptography import x509
+
+    nas_pem = x509.load_der_x509_certificate(nas_der).public_bytes(serialization.Encoding.PEM)
+    ident = DeviceIdentity(
+        root=tmp_path / "id",
+        device_digest=nas_digest,
+        uni_did="uni-nas-001",
+        private_key=nas_key,
+        cert2_pem=ca_pem,
+        cert3_pem=nas_pem,
+    )
+    storage = StorageAdapter(
+        account_root=tmp_path / "backup_acct",
+        smb_user="hv_acct1",
+        smb_password="TestPassword123456",
+        smb_port=1446,
+    )
+
+    server = HyperVaultUdpServer(
+        host_ip="127.0.0.1",
+        kcp_port=0,
+        user_id=uid,
+        identity=ident,
+        display_name="HyperVault Test",
+        storage=storage,
+    )
+    server.start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setblocking(False)
+    server_addr = ("127.0.0.1", server.kcp_port)
+
+    try:
+        kcp = KcpSession(conv=KCP_CONV)
+        dec = MeshDecoder()
+
+        # 1. Physical Sync with HyperOS 4.0 unknown_8_wire
+        sync_mc = MiConnectFrame(
+            version=0,
+            physical=PhysConnFrame(
+                connection_id=10,
+                frame_type=PHYS_SYNC_REQ,
+                sync_request=SyncRequest(
+                    timestamp_ms=int(time.time() * 1000),
+                    device=DeviceInfo(
+                        device_id=bytes.fromhex("54efc73974a2") + b"\x00" * 26,
+                        has_account=True,
+                        device_type=1,
+                        name="Xiaomi 17 Pro Max",
+                        os_version="OS4.0",
+                    ),
+                    peer_connection_id=10,
+                    unknown_8_wire=b"hyperos4-ext",
+                ),
+            ),
+        )
+        replies = _exchange(sock, kcp, dec, server_addr, encode_mesh(DATA_TYPE_CONTROL, sync_mc.encode()))
+        mc_resp = MiConnectFrame.decode(replies[0].payload)
+        assert mc_resp.physical is not None and mc_resp.physical.sync_response is not None
+        assert mc_resp.physical.sync_response.status == 0
+
+        # 2. Logical SyncInfo + 4-step AccountPair mutual auth
+        phone_digest = bytes.fromhex("54efc73974a2") + b"\x22" * 26
+        phone_der, phone_key = make_leaf_with_ca(ca_cert, ca_key, uid, phone_digest, 1)
+        ap_client = AccountPairClient(
+            user_id=uid, cert3_der=phone_der, private_key=phone_key, intermediates=[ca_cert]
+        )
+
+        sync_info = SyncInfo(
+            service_name=NETWORKING_SERVICE_NAME,
+            uid_feature_wire=build_uid_feature(uid),
+        )
+        lf_sync = LogiConnFrame(
+            local_id=1,
+            remote_id=0,
+            logical_connection_id=1,
+            encrypted=False,
+            inner_wire=LogiConnInnerFrame(frame_type=LOGI_SYNC_INFO, sync_info_wire=sync_info.encode()).encode(),
+        )
+        replies = _exchange(
+            sock, kcp, dec, server_addr, encode_mesh(DATA_TYPE_CONTROL, MiConnectFrame(logical=[lf_sync]).encode())
+        )
+        nas_lid = MiConnectFrame.decode(replies[0].payload).logical[0].local_id
+
+        # Step 1 -> 2
+        m1 = ap_client.start()
+        lf1 = LogiConnFrame(
+            local_id=1,
+            remote_id=nas_lid,
+            logical_connection_id=1,
+            encrypted=False,
+            inner_wire=LogiConnInnerFrame(
+                frame_type=LOGI_AUTH_HANDSHAKE, auth_handshake=AuthHandshakeFrame(key_index=0, data=m1)
+            ).encode(),
+        )
+        r2 = _exchange(sock, kcp, dec, server_addr, encode_mesh(DATA_TYPE_CONTROL, MiConnectFrame(logical=[lf1]).encode()))
+        m2 = LogiConnInnerFrame.decode(MiConnectFrame.decode(r2[0].payload).logical[0].inner_wire).auth_handshake.data
+
+        # Step 3 -> 4
+        m3 = ap_client.handle_server_notify(m2)
+        lf3 = LogiConnFrame(
+            local_id=1,
+            remote_id=nas_lid,
+            logical_connection_id=1,
+            encrypted=False,
+            inner_wire=LogiConnInnerFrame(
+                frame_type=LOGI_AUTH_HANDSHAKE, auth_handshake=AuthHandshakeFrame(key_index=0, data=m3)
+            ).encode(),
+        )
+        r4 = _exchange(sock, kcp, dec, server_addr, encode_mesh(DATA_TYPE_CONTROL, MiConnectFrame(logical=[lf3]).encode()))
+        m4 = LogiConnInnerFrame.decode(MiConnectFrame.decode(r4[0].payload).logical[0].inner_wire).auth_handshake.data
+        auth_res = ap_client.handle_server_finished(m4)
+        cipher = ConnectionCipher(auth_res.session_key)
+
+        # 3. NetworkingSync (00150323)
+        phone_info = build_trusted_device_info(
+            device_name="Xiaomi 17 Pro Max",
+            device_digest=phone_digest,
+            account_uid=uid,
+            kcp_port=50000,
+            host_ip="127.0.0.1",
+            uni_did="uni-phone-1",
+            model_name="Xiaomi 17 Pro Max",
+            os_version="OS4.0",
+        )
+        net_payload = pack_logical_payload(
+            DATA_TYPE_ENCRYPTED_PAYLOAD, nas_lid, build_networking_sync(phone_info), encrypt_fn=cipher.encrypt
+        )
+        rnet = _exchange(sock, kcp, dec, server_addr, encode_mesh(DATA_TYPE_ENCRYPTED_PAYLOAD, net_payload))
+        _, net_body, _ = unpack_logical_payload(
+            DATA_TYPE_ENCRYPTED_PAYLOAD, rnet[0].payload, expected_destination_id=1, decrypt_fn=cipher.decrypt
+        )
+        kind, nas_meta = parse_networking_envelope(net_body)
+        assert kind == 2 and nas_meta is not None and nas_meta.device_name == "HyperVault Test"
+
+        # 4. Open DFS logical service & request dynamic UDP DataSocket port
+        dfs_req = LogiConnInnerFrame(frame_type=LOGI_REQUEST, request=LogiRequest(service_name=DFS_LOGICAL_SERVICE))
+        lf_dfs = LogiConnFrame(
+            local_id=1,
+            remote_id=nas_lid,
+            logical_connection_id=1,
+            encrypted=True,
+            inner_wire=cipher.encrypt(dfs_req.encode()),
+        )
+        _exchange(sock, kcp, dec, server_addr, encode_mesh(DATA_TYPE_CONTROL, MiConnectFrame(logical=[lf_dfs]).encode()))
+
+        trans_key = bytes(range(32))
+        ppr = PeerPortRequest(client_channel_id=7, connection_id=1, trans_key=trans_key)
+        cf_req = encode_channel_frame(PROTO_REQUEST_PEER_PORT, ppr.encode(), message_id=9)
+        dfs_wire = pack_logical_payload(DATA_TYPE_ENCRYPTED_PAYLOAD, nas_lid, cf_req, encrypt_fn=cipher.encrypt)
+        rport = _exchange(sock, kcp, dec, server_addr, encode_mesh(DATA_TYPE_ENCRYPTED_PAYLOAD, dfs_wire))
+        _, port_body, _ = unpack_logical_payload(
+            DATA_TYPE_ENCRYPTED_PAYLOAD, rport[0].payload, expected_destination_id=1, decrypt_fn=cipher.decrypt
+        )
+        cf_resp = decode_channel_frame(port_body)
+        assert cf_resp.protocol_type == PROTO_RESPONSE_PEER_PORT
+        ppr_resp = PeerPortResponse.decode(cf_resp.payload)
+        assert ppr_resp.status == 0 and ppr_resp.port > 0
+
+        # 5. Connect to dynamic UDP DataSocket & run DistributedFile JSON-RPC 2.0
+        dsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        dsock.setblocking(False)
+        dkcp = KcpSession(conv=KCP_CONV)
+        daddr = ("127.0.0.1", ppr_resp.port)
+        try:
+            dkcp.send(encode_client_info(ppr_resp.server_channel_id))
+            neg_msg = None
+            t0 = int(time.monotonic() * 1000)
+            while time.monotonic() < (t0 / 1000.0) + 3.0 and neg_msg is None:
+                for dg in dkcp.update(int(time.monotonic() * 1000) - t0):
+                    dsock.sendto(dg, daddr)
+                try:
+                    ddata, _ = dsock.recvfrom(65535)
+                    msgs = dkcp.input(ddata)
+                    if msgs:
+                        neg_msg = msgs[0]
+                except BlockingIOError:
+                    time.sleep(0.005)
+            assert neg_msg is not None
+            srv_info = decode_negotiation(neg_msg)
+            assert srv_info.kind == 1 and srv_info.mtu == 0
+
+            # Helper to send an encrypted NPacket and receive N replies
+            def send_rpc(obj, expect=1):
+                npkt = encode_npacket(json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+                dkcp.send(encrypt_data_packet(trans_key, npkt))
+                got = []
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and len(got) < expect:
+                    for dg in dkcp.update(int(time.monotonic() * 1000) - t0):
+                        dsock.sendto(dg, daddr)
+                    try:
+                        ddata, _ = dsock.recvfrom(65535)
+                        for m in dkcp.input(ddata):
+                            got.append(json.loads(decode_npacket(decrypt_data_packet(trans_key, m)).payload))
+                    except BlockingIOError:
+                        time.sleep(0.005)
+                assert len(got) == expect
+                return got
+
+            # distributedfile.init -> returns null + onInitResult callback
+            init_out = send_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "distributedfile.init",
+                    "params": [
+                        "54efc73974a2",
+                        {
+                            "packageName": "com.milink.service",
+                            "name": "DistributedFile",
+                            "handleName": "serverstatuslistener@1",
+                        },
+                    ],
+                },
+                expect=2,
+            )
+            assert init_out[0]["result"] is None
+            assert init_out[1]["method"] == "serverstatuslistener@1.onInitResult"
+            assert init_out[1]["params"][2]["mPort"] == 1446
+
+            # distributedfile.getPathInfo
+            pinfo = send_rpc(
+                {"jsonrpc": "2.0", "id": 2, "method": "distributedfile.getPathInfo", "params": ["54efc73974a2"]}
+            )[0]
+            dev_dfs = pinfo["result"][0]["mAbsolutePath"]
+            assert dev_dfs.startswith("/XiaomiStorage/backups/.devices/")
+
+            # Write a fake backup file, test isExist + getFileMd5
+            sample_data = b"HyperOS4-Backup-Data" * 50
+            local_file = tmp_path / "backup_acct" / dev_dfs.removeprefix("/XiaomiStorage/") / "sample.bak"
+            local_file.write_bytes(sample_data)
+
+            ex = send_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "distributedfile.isExist",
+                    "params": ["54efc73974a2", f"{dev_dfs}/sample.bak"],
+                }
+            )[0]
+            assert ex["result"] is True
+
+            md5 = send_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "distributedfile.getFileMd5",
+                    "params": ["54efc73974a2", f"{dev_dfs}/sample.bak"],
+                }
+            )[0]
+            assert md5["result"] == hashlib.md5(sample_data).hexdigest()
+        finally:
+            dsock.close()
+    finally:
+        sock.close()
+        server.stop()

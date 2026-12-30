@@ -1,0 +1,41 @@
+name: hypervault-macvlan
+
+# Optional macvlan deployment giving HyperVault its own dedicated LAN IP
+# Adjust parent interface (e.g. eth0 / ovs_eth0), subnet, gateway, and ipv4_address.
+services:
+  hypervault:
+    image: hypervault:0.1.0
+    container_name: hypervault
+    restart: unless-stopped
+    stop_grace_period: 30s
+    devices:
+      - /dev/fuse:/dev/fuse
+    cap_add:
+      - SYS_ADMIN
+    environment:
+      PUID: "1026"
+      PGID: "100"
+      WEB_PORT: "8868"
+      KCP_PORT_BASE: "49521"
+      SMB_PORT_BASE: "1446"
+      SMB_INNER_BASE: "24460"
+      HOST_IP: "192.168.8.240"
+      DISPLAY_NAME: "HyperVault NAS"
+      WEB_ALLOW: "127.0.0.1/32 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ::1/128"
+      TZ: Asia/Shanghai
+    volumes:
+      - /volume1/docker/hypervault/data:/data
+      - /volume1/docker/hypervault/backups:/backups
+    networks:
+      hv_macvlan:
+        ipv4_address: 192.168.8.240
+
+networks:
+  hv_macvlan:
+    driver: macvlan
+    driver_opts:
+      parent: eth0
+    ipam:
+      config:
+        - subnet: 192.168.8.0/24
+          gateway: 192.168.8.1

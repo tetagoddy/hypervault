@@ -1,0 +1,395 @@
+package samba
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unicode/utf16"
+
+	"golang.org/x/crypto/md4" //nolint:staticcheck // required by Samba smbpasswd NT hash format
+)
+
+const ShareName = "XiaomiStorage"
+
+// Instance manages one account-isolated private smbd process strictly under /run/hypervault/samba/<id>
+// plus a LAN TCP proxy that meters live RX/TX throughput.
+type Instance struct {
+	AccountID  string
+	RunBase    string // container-internal /run/hypervault/samba/<account_id>
+	SharePath  string // <BACKUP_DIR>/<account_dir>
+	User       string
+	Password   string
+	UID        int
+	PublicPort int // LAN port advertised to Xiaomi phone (e.g. 1446)
+	InnerPort  int // loopback smbd port (e.g. 24460)
+
+	rxBytes atomic.Uint64
+	txBytes atomic.Uint64
+
+	mu       sync.Mutex
+	cmd      *exec.Cmd
+	listener net.Listener
+	stopCh   chan struct{}
+	stopped  bool
+	onLog    func(level, msg string, data map[string]any)
+}
+
+func GeneratePassword(length int) (string, error) {
+	const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	buf := make([]byte, length)
+	for i := range buf {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(chars))))
+		if err != nil {
+			return "", err
+		}
+		buf[i] = chars[n.Int64()]
+	}
+	return string(buf), nil
+}
+
+// NTHash computes Samba's uppercase hex NT hash: MD4(UTF-16LE(password)).
+func NTHash(password string) string {
+	u16 := utf16.Encode([]rune(password))
+	b := make([]byte, len(u16)*2)
+	for i, c := range u16 {
+		binary.LittleEndian.PutUint16(b[i*2:], c)
+	}
+	h := md4.New()
+	_, _ = h.Write(b)
+	return strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
+}
+
+// FormatSMBPasswdLine produces a valid Samba smbpasswd line.
+func FormatSMBPasswdLine(user string, uid int, password string, now time.Time) string {
+	nt := NTHash(password)
+	return fmt.Sprintf("%s:%d:XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX:%s:[U          ]:LCT-%08X:\n",
+		user, uid, nt, uint32(now.Unix()))
+}
+
+// BuildSMBConf renders an ACL-immune private smb.conf with all runtime dirs under runBase.
+func BuildSMBConf(runBase, sharePath, user string, innerPort int) string {
+	return fmt.Sprintf(`[global]
+server role = standalone server
+workgroup = WORKGROUP
+netbios name = HYPERVAULT
+server string = HyperVault Storage
+security = user
+guest account = %s
+map to guest = never
+server min protocol = SMB2_02
+server max protocol = SMB3
+smb2 max write = 1048576
+smb ports = %d
+interfaces = 127.0.0.1
+bind interfaces only = yes
+disable netbios = yes
+unix extensions = no
+follow symlinks = no
+wide links = no
+dns proxy = no
+load printers = no
+printing = bsd
+printcap name = /dev/null
+passdb backend = smbpasswd:%s/smbpasswd
+private dir = %s/private
+lock directory = %s/lock
+state directory = %s/state
+cache directory = %s/cache
+pid directory = %s/run
+ncalrpc dir = %s/ncalrpc
+log file = %s/smbd.log
+max log size = 2048
+log level = 1
+
+[%s]
+path = %s
+read only = no
+browseable = yes
+guest ok = no
+valid users = %s
+force user = %s
+create mask = 0660
+directory mask = 0770
+veto files = /.hypervault-managed/.hypervault-trash/
+`,
+		user, innerPort,
+		runBase, runBase, runBase, runBase, runBase, runBase, runBase, runBase,
+		ShareName, sharePath, user, user,
+	)
+}
+
+func NewInstance(accountID, runRoot, sharePath, user string, publicPort, innerPort int, onLog func(level, msg string, data map[string]any)) (*Instance, error) {
+	pw, err := GeneratePassword(32)
+	if err != nil {
+		return nil, err
+	}
+	return &Instance{
+		AccountID:  accountID,
+		RunBase:    filepath.Join(runRoot, "samba", accountID),
+		SharePath:  sharePath,
+		User:       user,
+		Password:   pw,
+		UID:        os.Getuid(),
+		PublicPort: publicPort,
+		InnerPort:  innerPort,
+		stopCh:     make(chan struct{}),
+		onLog:      onLog,
+	}, nil
+}
+
+func (in *Instance) log(level, msg string, data map[string]any) {
+	if in.onLog != nil {
+		in.onLog(level, msg, data)
+	}
+}
+
+// PrepareLayout creates all private smbd directories strictly inside container-internal /run/hypervault
+// and enforces exact 0700 permissions on private/ and lock/msg.sock/.
+func (in *Instance) PrepareLayout() error {
+	dirs := []struct {
+		rel  string
+		mode os.FileMode
+	}{
+		{"", 0o700},
+		{"private", 0o700},
+		{"lock", 0o755},
+		{"lock/msg.sock", 0o700},
+		{"state", 0o755},
+		{"cache", 0o755},
+		{"run", 0o755},
+		{"ncalrpc", 0o755},
+	}
+	for _, d := range dirs {
+		p := filepath.Join(in.RunBase, d.rel)
+		if err := os.MkdirAll(p, d.mode); err != nil {
+			return fmt.Errorf("mkdir %s: %w", p, err)
+		}
+		if err := os.Chmod(p, d.mode); err != nil {
+			return fmt.Errorf("chmod %s: %w", p, err)
+		}
+	}
+	// Verify msg.sock mode explicitly (protects against unexpected umask or mount issues)
+	msgSock := filepath.Join(in.RunBase, "lock", "msg.sock")
+	fi, err := os.Stat(msgSock)
+	if err != nil {
+		return err
+	}
+	if fi.Mode().Perm() != 0o700 {
+		return fmt.Errorf("msg.sock permissions invalid: got %#o want 0700", fi.Mode().Perm())
+	}
+
+	if err := os.MkdirAll(in.SharePath, 0o775); err != nil {
+		return fmt.Errorf("mkdir sharePath %s: %w", in.SharePath, err)
+	}
+
+	passPath := filepath.Join(in.RunBase, "smbpasswd")
+	line := FormatSMBPasswdLine(in.User, in.UID, in.Password, time.Now())
+	if err := os.WriteFile(passPath, []byte(line), 0o600); err != nil {
+		return err
+	}
+
+	confPath := filepath.Join(in.RunBase, "smb.conf")
+	conf := BuildSMBConf(in.RunBase, in.SharePath, in.User, in.InnerPort)
+	return os.WriteFile(confPath, []byte(conf), 0o600)
+}
+
+func (in *Instance) Start() error {
+	if err := in.PrepareLayout(); err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", in.PublicPort))
+	if err != nil {
+		return fmt.Errorf("smb proxy listen :%d: %w", in.PublicPort, err)
+	}
+	in.mu.Lock()
+	in.listener = ln
+	in.mu.Unlock()
+
+	go in.acceptLoop(ln)
+	go in.superviseSMBD()
+	in.log("info", "Isolated SMB runtime started", map[string]any{
+		"publicPort": in.PublicPort,
+		"innerPort":  in.InnerPort,
+		"runDir":     in.RunBase,
+	})
+	return nil
+}
+
+func (in *Instance) superviseSMBD() {
+	confPath := filepath.Join(in.RunBase, "smb.conf")
+	backoff := time.Second
+	for {
+		select {
+		case <-in.stopCh:
+			return
+		default:
+		}
+		cmd := exec.Command("smbd", "-F", "--no-process-group", "-s", confPath)
+		cmd.Env = os.Environ()
+		stderrBuf := &cappedBuffer{max: 2048}
+		cmd.Stderr = stderrBuf
+		if err := cmd.Start(); err != nil {
+			in.log("error", "Failed to launch smbd", map[string]any{"error": err.Error()})
+			select {
+			case <-in.stopCh:
+				return
+			case <-time.After(backoff):
+				if backoff < 15*time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+		}
+		in.mu.Lock()
+		in.cmd = cmd
+		in.mu.Unlock()
+		backoff = time.Second
+
+		err := cmd.Wait()
+		select {
+		case <-in.stopCh:
+			return
+		default:
+			msg := "smbd exited unexpectedly, restarting"
+			if err != nil {
+				msg = fmt.Sprintf("smbd exited (%v), restarting", err)
+			}
+			fields := map[string]any{"runDir": in.RunBase}
+			if tail := strings.TrimSpace(stderrBuf.String()); tail != "" {
+				fields["stderr"] = tail
+			}
+			in.log("warn", msg, fields)
+			select {
+			case <-in.stopCh:
+				return
+			case <-time.After(backoff):
+				if backoff < 15*time.Second {
+					backoff *= 2
+				}
+			}
+		}
+	}
+}
+
+func (in *Instance) acceptLoop(ln net.Listener) {
+	for {
+		client, err := ln.Accept()
+		if err != nil {
+			select {
+			case <-in.stopCh:
+				return
+			default:
+				continue
+			}
+		}
+		go in.proxyConn(client)
+	}
+}
+
+func (in *Instance) proxyConn(client net.Conn) {
+	defer client.Close()
+	backend, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", in.InnerPort), 5*time.Second)
+	if err != nil {
+		return
+	}
+	defer backend.Close()
+
+	copyMetered := func(dst, src net.Conn, counter *atomic.Uint64) {
+		buf := make([]byte, 32*1024)
+		for {
+			nr, rerr := src.Read(buf)
+			if nr > 0 {
+				nw, werr := dst.Write(buf[:nr])
+				if nw > 0 {
+					counter.Add(uint64(nw))
+				}
+				if werr != nil || nw != nr {
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}
+
+	done := make(chan struct{}, 2)
+	go func() {
+		copyMetered(backend, client, &in.rxBytes)
+		done <- struct{}{}
+	}()
+	go func() {
+		copyMetered(client, backend, &in.txBytes)
+		done <- struct{}{}
+	}()
+	<-done
+}
+
+func (in *Instance) Bytes() (rx uint64, tx uint64) {
+	return in.rxBytes.Load(), in.txBytes.Load()
+}
+
+func (in *Instance) Stop() {
+	in.mu.Lock()
+	if in.stopped {
+		in.mu.Unlock()
+		return
+	}
+	in.stopped = true
+	close(in.stopCh)
+	ln := in.listener
+	cmd := in.cmd
+	in.mu.Unlock()
+
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		time.AfterFunc(3*time.Second, func() {
+			_ = cmd.Process.Kill()
+		})
+	}
+}
+
+type cappedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	origLen := len(p)
+	if len(p) >= c.max {
+		c.buf.Reset()
+		_, _ = c.buf.Write(p[len(p)-c.max:])
+		return origLen, nil
+	}
+	if excess := c.buf.Len() + len(p) - c.max; excess > 0 {
+		data := append([]byte(nil), c.buf.Bytes()[excess:]...)
+		c.buf.Reset()
+		_, _ = c.buf.Write(data)
+	}
+	_, _ = c.buf.Write(p)
+	return origLen, nil
+}
+
+func (c *cappedBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}

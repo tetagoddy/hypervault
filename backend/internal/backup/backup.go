@@ -1,0 +1,629 @@
+package backup
+
+import (
+	"archive/zip"
+	"crypto/md5"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// DescriptorItem describes one backup entry parsed from descript.xml.
+type DescriptorItem struct {
+	Name        string `json:"name"`
+	PackageName string `json:"packageName,omitempty"`
+	FileName    string `json:"fileName"`
+	Size        int64  `json:"size"`
+	MD5         string `json:"md5,omitempty"`
+}
+
+// Descriptor holds parsed metadata for a HyperOS backup snapshot.
+type Descriptor struct {
+	DeviceName  string           `json:"deviceName,omitempty"`
+	OSVersion   string           `json:"osVersion,omitempty"`
+	CreatedAt   string           `json:"createdAt,omitempty"`
+	BackupType  string           `json:"backupType,omitempty"`
+	Items       []DescriptorItem `json:"items"`
+	ParseSource string           `json:"parseSource"` // descript.xml or fallback
+}
+
+// Snapshot summarizes one backup snapshot directory.
+type Snapshot struct {
+	ID            string `json:"id"`
+	AccountID     string `json:"accountId"`
+	DeviceDir     string `json:"deviceDir"`
+	DeviceID      string `json:"deviceId"`
+	DeviceName    string `json:"deviceName"`
+	Kind          string `json:"kind"` // full (.AllBackup), app (.AppBackup), album
+	Name          string `json:"name"`
+	Path          string `json:"path"`
+	Status        string `json:"status"` // complete, descriptor_only, in_progress
+	HasDescriptor bool   `json:"hasDescriptor"`
+	HasEndMarker  bool   `json:"hasEndMarker"`
+	TotalBytes    int64  `json:"totalBytes"`
+	FileCount     int    `json:"fileCount"`
+	ModTime       string `json:"modTime"`
+}
+
+// VerifyItemResult reports verification status of one declared file (single or chunked).
+type VerifyItemResult struct {
+	FileName      string `json:"fileName"`
+	DisplayName   string `json:"displayName"`
+	Mode          string `json:"mode"` // single, chunked, missing
+	ChunkCount    int    `json:"chunkCount"`
+	ExpectedBytes int64  `json:"expectedBytes"`
+	ActualBytes   int64  `json:"actualBytes"`
+	OK            bool   `json:"ok"`
+	Error         string `json:"error,omitempty"`
+	MD5           string `json:"md5,omitempty"`
+}
+
+// VerifyReport aggregates native chunk verification across a snapshot.
+type VerifyReport struct {
+	SnapshotPath string             `json:"snapshotPath"`
+	Status       string             `json:"status"` // passed, warning, failed
+	CheckedAt    string             `json:"checkedAt"`
+	TotalItems   int                `json:"totalItems"`
+	PassedItems  int                `json:"passedItems"`
+	FailedItems  int                `json:"failedItems"`
+	TotalBytes   int64              `json:"totalBytes"`
+	Items        []VerifyItemResult `json:"items"`
+}
+
+// FileEntry represents a directory entry for the confined web file browser.
+type FileEntry struct {
+	Name    string `json:"name"`
+	RelPath string `json:"relPath"`
+	IsDir   bool   `json:"isDir"`
+	Size    int64  `json:"size"`
+	ModTime string `json:"modTime"`
+}
+
+var chunkSuffixRe = regexp.MustCompile(`^(.+)\.(\d{3})$`)
+
+// ParseDescriptor parses Xiaomi's descript.xml flexibly across MIUI/HyperOS schema variants.
+func ParseDescriptor(path string) (Descriptor, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Descriptor{}, err
+	}
+	desc := Descriptor{ParseSource: "descript.xml", Items: []DescriptorItem{}}
+
+	dec := xml.NewDecoder(strings.NewReader(string(raw)))
+	var currentItem *DescriptorItem
+	var currentTag string
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return desc, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			name := strings.ToLower(t.Name.Local)
+			currentTag = name
+			if name == "package" || name == "item" || name == "app" || name == "bak" || name == "file" {
+				item := DescriptorItem{}
+				for _, attr := range t.Attr {
+					ak := strings.ToLower(attr.Name.Local)
+					switch ak {
+					case "name", "filename", "path", "bakfile":
+						if item.FileName == "" {
+							item.FileName = attr.Value
+						}
+					case "appname", "label", "title":
+						item.Name = attr.Value
+					case "packagename", "pkg":
+						item.PackageName = attr.Value
+					case "size", "datasize", "length":
+						if n, err := strconv.ParseInt(attr.Value, 10, 64); err == nil {
+							item.Size = n
+						}
+					case "md5", "checksum", "hash":
+						item.MD5 = strings.ToLower(attr.Value)
+					}
+				}
+				currentItem = &item
+			} else {
+				for _, attr := range t.Attr {
+					ak := strings.ToLower(attr.Name.Local)
+					switch ak {
+					case "device", "devicename", "model":
+						if desc.DeviceName == "" {
+							desc.DeviceName = attr.Value
+						}
+					case "version", "osversion":
+						if desc.OSVersion == "" {
+							desc.OSVersion = attr.Value
+						}
+					case "time", "date", "createdat":
+						if desc.CreatedAt == "" {
+							desc.CreatedAt = attr.Value
+						}
+					}
+				}
+			}
+		case xml.CharData:
+			val := strings.TrimSpace(string(t))
+			if val == "" {
+				continue
+			}
+			if currentItem != nil {
+				switch currentTag {
+				case "bakfile", "filename", "file", "path":
+					if currentItem.FileName == "" {
+						currentItem.FileName = val
+					}
+				case "appname", "name", "label":
+					if currentItem.Name == "" {
+						currentItem.Name = val
+					}
+				case "packagename", "pkg":
+					currentItem.PackageName = val
+				case "datasize", "size":
+					if n, err := strconv.ParseInt(val, 10, 64); err == nil {
+						currentItem.Size = n
+					}
+				case "md5", "checksum":
+					currentItem.MD5 = strings.ToLower(val)
+				}
+			} else {
+				switch currentTag {
+				case "devicename", "device":
+					desc.DeviceName = val
+				case "miui_version", "osversion", "version":
+					if desc.OSVersion == "" {
+						desc.OSVersion = val
+					}
+				case "date", "time", "createdat":
+					if desc.CreatedAt == "" {
+						desc.CreatedAt = val
+					}
+				case "type", "backuptype":
+					desc.BackupType = val
+				}
+			}
+		case xml.EndElement:
+			name := strings.ToLower(t.Name.Local)
+			if currentItem != nil && (name == "package" || name == "item" || name == "app" || name == "bak" || name == "file") {
+				if currentItem.FileName != "" {
+					if currentItem.Name == "" {
+						currentItem.Name = currentItem.FileName
+					}
+					desc.Items = append(desc.Items, *currentItem)
+				}
+				currentItem = nil
+			}
+			currentTag = ""
+		}
+	}
+	return desc, nil
+}
+
+func splitDeviceDirName(name string) (display, id string) {
+	if idx := strings.LastIndex(name, "--"); idx > 0 {
+		return name[:idx], name[idx+2:]
+	}
+	return name, name
+}
+
+func dirStats(root string) (total int64, count int, mod time.Time) {
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		total += info.Size()
+		count++
+		if info.ModTime().After(mod) {
+			mod = info.ModTime()
+		}
+		return nil
+	})
+	return
+}
+
+// ScanAccount enumerates all snapshots under <accountBackupDir>/backups/.devices/.
+func ScanAccount(accountID, accountBackupDir string) []Snapshot {
+	devicesDir := filepath.Join(accountBackupDir, "backups", ".devices")
+	entries, err := os.ReadDir(devicesDir)
+	if err != nil {
+		return []Snapshot{}
+	}
+	var out []Snapshot
+	for _, devEntry := range entries {
+		if !devEntry.IsDir() || strings.HasPrefix(devEntry.Name(), ".") {
+			continue
+		}
+		devPath := filepath.Join(devicesDir, devEntry.Name())
+		devName, devID := splitDeviceDirName(devEntry.Name())
+
+		for _, kindSpec := range []struct {
+			folder string
+			kind   string
+		}{
+			{".AllBackup", "full"},
+			{".AppBackup", "app"},
+		} {
+			kindPath := filepath.Join(devPath, kindSpec.folder)
+			snaps, err := os.ReadDir(kindPath)
+			if err != nil {
+				continue
+			}
+			for _, sn := range snaps {
+				if !sn.IsDir() {
+					continue
+				}
+				snapPath := filepath.Join(kindPath, sn.Name())
+				_, errDesc := os.Stat(filepath.Join(snapPath, "descript.xml"))
+				_, errEnd := os.Stat(filepath.Join(snapPath, "end"))
+				hasDesc := errDesc == nil
+				hasEnd := errEnd == nil
+				status := "in_progress"
+				if hasDesc && hasEnd {
+					status = "complete"
+				} else if hasDesc {
+					status = "descriptor_only"
+				}
+				size, count, mod := dirStats(snapPath)
+				if mod.IsZero() {
+					if fi, err := sn.Info(); err == nil {
+						mod = fi.ModTime()
+					}
+				}
+				out = append(out, Snapshot{
+					ID:            fmt.Sprintf("%s/%s/%s/%s", accountID, devEntry.Name(), kindSpec.folder, sn.Name()),
+					AccountID:     accountID,
+					DeviceDir:     devEntry.Name(),
+					DeviceID:      devID,
+					DeviceName:    devName,
+					Kind:          kindSpec.kind,
+					Name:          sn.Name(),
+					Path:          snapPath,
+					Status:        status,
+					HasDescriptor: hasDesc,
+					HasEndMarker:  hasEnd,
+					TotalBytes:    size,
+					FileCount:     count,
+					ModTime:       mod.UTC().Format(time.RFC3339),
+				})
+			}
+		}
+
+		// Also surface album / media backup folders directly under device dir
+		subEntries, _ := os.ReadDir(devPath)
+		for _, sub := range subEntries {
+			if !sub.IsDir() || strings.HasPrefix(sub.Name(), ".") {
+				continue
+			}
+			albumPath := filepath.Join(devPath, sub.Name())
+			size, count, mod := dirStats(albumPath)
+			out = append(out, Snapshot{
+				ID:         fmt.Sprintf("%s/%s/%s", accountID, devEntry.Name(), sub.Name()),
+				AccountID:  accountID,
+				DeviceDir:  devEntry.Name(),
+				DeviceID:   devID,
+				DeviceName: devName,
+				Kind:       "album",
+				Name:       sub.Name(),
+				Path:       albumPath,
+				Status:     "complete",
+				TotalBytes: size,
+				FileCount:  count,
+				ModTime:    mod.UTC().Format(time.RFC3339),
+			})
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool { return out[i].ModTime > out[j].ModTime })
+	return out
+}
+
+// VerifySnapshot performs native chunk-aware verification without merging or copying files on disk.
+func VerifySnapshot(snapshotPath string, checkMD5 bool) (VerifyReport, error) {
+	entries, err := os.ReadDir(snapshotPath)
+	if err != nil {
+		return VerifyReport{}, err
+	}
+	fileSizes := make(map[string]int64)
+	chunkGroups := make(map[string]map[int]string)
+
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		name := e.Name()
+		if name == "descript.xml" || name == ".descript_tmp.xml" || name == "end" {
+			continue
+		}
+		fileSizes[name] = info.Size()
+		if m := chunkSuffixRe.FindStringSubmatch(name); m != nil {
+			base := m[1]
+			idx, _ := strconv.Atoi(m[2])
+			if chunkGroups[base] == nil {
+				chunkGroups[base] = make(map[int]string)
+			}
+			chunkGroups[base][idx] = name
+		}
+	}
+
+	var items []DescriptorItem
+	descPath := filepath.Join(snapshotPath, "descript.xml")
+	if desc, err := ParseDescriptor(descPath); err == nil && len(desc.Items) > 0 {
+		items = desc.Items
+	} else {
+		// Fallback: group discovered files natively
+		seenBase := map[string]bool{}
+		for name := range fileSizes {
+			if m := chunkSuffixRe.FindStringSubmatch(name); m != nil {
+				base := m[1]
+				if !seenBase[base] {
+					seenBase[base] = true
+					items = append(items, DescriptorItem{Name: base, FileName: base})
+				}
+				continue
+			}
+			items = append(items, DescriptorItem{Name: name, FileName: name})
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].FileName < items[j].FileName })
+	}
+
+	report := VerifyReport{
+		SnapshotPath: snapshotPath,
+		CheckedAt:    time.Now().UTC().Format(time.RFC3339),
+		Items:        make([]VerifyItemResult, 0, len(items)),
+	}
+
+	for _, it := range items {
+		res := VerifyItemResult{
+			FileName:      it.FileName,
+			DisplayName:   it.Name,
+			ExpectedBytes: it.Size,
+		}
+		if res.DisplayName == "" {
+			res.DisplayName = it.FileName
+		}
+
+		// Direct exact file match
+		if sz, ok := fileSizes[it.FileName]; ok {
+			res.Mode = "single"
+			res.ChunkCount = 1
+			res.ActualBytes = sz
+			res.OK = it.Size <= 0 || sz == it.Size
+			if !res.OK {
+				res.Error = fmt.Sprintf("size mismatch: got %d want %d", sz, it.Size)
+			} else if checkMD5 && it.MD5 != "" {
+				sum, err := streamMD5Files([]string{filepath.Join(snapshotPath, it.FileName)})
+				if err != nil {
+					res.OK = false
+					res.Error = err.Error()
+				} else {
+					res.MD5 = sum
+					if sum != it.MD5 {
+						res.OK = false
+						res.Error = fmt.Sprintf("md5 mismatch: got %s want %s", sum, it.MD5)
+					}
+				}
+			}
+		} else if chunks, ok := chunkGroups[it.FileName]; ok {
+			res.Mode = "chunked"
+			res.ChunkCount = len(chunks)
+			var ordered []string
+			var total int64
+			gap := false
+			for i := 0; i < len(chunks); i++ {
+				fn, exists := chunks[i]
+				if !exists {
+					gap = true
+					res.Error = fmt.Sprintf("missing chunk .%03d", i)
+					break
+				}
+				total += fileSizes[fn]
+				ordered = append(ordered, filepath.Join(snapshotPath, fn))
+			}
+			res.ActualBytes = total
+			if gap {
+				res.OK = false
+			} else if it.Size > 0 && total != it.Size {
+				res.OK = false
+				res.Error = fmt.Sprintf("chunked size mismatch: got %d want %d", total, it.Size)
+			} else {
+				res.OK = true
+				if checkMD5 && it.MD5 != "" {
+					sum, err := streamMD5Files(ordered)
+					if err != nil {
+						res.OK = false
+						res.Error = err.Error()
+					} else {
+						res.MD5 = sum
+						if sum != it.MD5 {
+							res.OK = false
+							res.Error = fmt.Sprintf("chunked md5 mismatch: got %s want %s", sum, it.MD5)
+						}
+					}
+				}
+			}
+		} else {
+			res.Mode = "missing"
+			res.OK = false
+			res.Error = "declared file or chunks not found"
+		}
+
+		report.TotalItems++
+		report.TotalBytes += res.ActualBytes
+		if res.OK {
+			report.PassedItems++
+		} else {
+			report.FailedItems++
+		}
+		report.Items = append(report.Items, res)
+	}
+
+	if report.FailedItems == 0 {
+		report.Status = "passed"
+	} else if report.PassedItems > 0 {
+		report.Status = "warning"
+	} else {
+		report.Status = "failed"
+	}
+	return report, nil
+}
+
+func streamMD5Files(paths []string) (string, error) {
+	h := md5.New()
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			return "", err
+		}
+		_, err = io.Copy(h, f)
+		_ = f.Close()
+		if err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// ResolveConfined joins relPath onto baseDir strictly preventing path traversal or symlink escapes.
+func ResolveConfined(baseDir, relPath string) (string, error) {
+	if strings.ContainsRune(relPath, '\x00') || strings.ContainsRune(relPath, '\\') {
+		return "", errors.New("invalid path characters")
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", err
+	}
+	cleaned := filepath.Clean("/" + relPath)
+	target := filepath.Join(absBase, strings.TrimPrefix(cleaned, "/"))
+	rel, err := filepath.Rel(absBase, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", errors.New("path escapes root directory")
+	}
+	if realBase, err := filepath.EvalSymlinks(absBase); err == nil {
+		if realTarget, err := filepath.EvalSymlinks(target); err == nil {
+			rrel, err := filepath.Rel(realBase, realTarget)
+			if err != nil || rrel == ".." || strings.HasPrefix(rrel, ".."+string(os.PathSeparator)) {
+				return "", errors.New("symlink escapes root directory")
+			}
+		}
+	}
+	return target, nil
+}
+
+func ListDir(baseDir, relPath string) ([]FileEntry, error) {
+	target, err := ResolveConfined(baseDir, relPath)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FileEntry, 0, len(entries))
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		childRel := filepath.ToSlash(filepath.Join(strings.TrimPrefix(relPath, "/"), e.Name()))
+		out = append(out, FileEntry{
+			Name:    e.Name(),
+			RelPath: childRel,
+			IsDir:   e.IsDir(),
+			Size:    info.Size(),
+			ModTime: info.ModTime().UTC().Format(time.RFC3339),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsDir != out[j].IsDir {
+			return out[i].IsDir
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out, nil
+}
+
+// StreamZIP streams a file or directory directly into an HTTP response as a ZIP archive without temp files.
+func StreamZIP(w http.ResponseWriter, baseDir, relPath, zipName string) error {
+	target, err := ResolveConfined(baseDir, relPath)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return err
+	}
+	if zipName == "" {
+		zipName = filepath.Base(target) + ".zip"
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(zipName)))
+
+	zw := zip.NewWriter(w)
+	defer zw.Close()
+
+	if !info.IsDir() {
+		return addFileToZip(zw, target, filepath.Base(target))
+	}
+
+	return filepath.WalkDir(target, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		rel, err := filepath.Rel(target, p)
+		if err != nil {
+			return nil
+		}
+		return addFileToZip(zw, p, filepath.ToSlash(rel))
+	})
+}
+
+func addFileToZip(zw *zip.Writer, filePath, archiveName string) error {
+	fi, err := os.Stat(filePath)
+	if err != nil {
+		return err
+	}
+	hdr, err := zip.FileInfoHeader(fi)
+	if err != nil {
+		return err
+	}
+	hdr.Name = archiveName
+	hdr.Method = zip.Store // Avoid wasting NAS CPU compressing already-compressed backups/media
+	writer, err := zw.CreateHeader(hdr)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(writer, f)
+	return err
+}

@@ -1,0 +1,194 @@
+package config
+
+import (
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+const Version = "0.1.0"
+
+// RetentionPolicy defines automated snapshot pruning behavior.
+type RetentionPolicy struct {
+	Enabled      bool   `json:"enabled"`
+	ScheduleTime string `json:"scheduleTime"` // HH:MM in TZ
+	KeepCount    int    `json:"keepCount"`
+	MaxAgeDays   int    `json:"maxAgeDays"`
+	MoveToTrash  bool   `json:"moveToTrash"`
+}
+
+// Settings are user-editable runtime settings persisted under DATA_DIR/settings.json.
+type Settings struct {
+	DisplayName   string          `json:"displayName"`
+	WebUser       string          `json:"webUser"`
+	PasswordHash  string          `json:"passwordHash,omitempty"` // scrypt hash; empty disables login if AuthRequired=false
+	AuthRequired  bool            `json:"authRequired"`
+	AllowCIDRs    []string        `json:"allowCidrs"`
+	Retention     RetentionPolicy `json:"retention"`
+	LastScheduled string          `json:"lastScheduled,omitempty"`
+}
+
+// Config combines env-derived deployment settings and persistent Settings.
+type Config struct {
+	mu sync.RWMutex
+
+	WebPort      int
+	KCPPortBase  int
+	SMBPortBase  int
+	SMBInnerBase int
+	DataDir      string
+	BackupDir    string
+	RunDir       string
+	PythonBin    string
+	EngineDir    string
+	HostIP       string
+	Timezone     string
+	EnvWebUser   string
+	EnvWebPass   string
+
+	Settings Settings
+}
+
+func envStr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(key string, def int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return def
+	}
+	return n
+}
+
+func defaultAllowCIDRs() []string {
+	raw := envStr("WEB_ALLOW", "127.0.0.1/32 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ::1/128")
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return []string{"127.0.0.1/32", "192.168.0.0/16"}
+	}
+	return fields
+}
+
+func detectLocalIP() string {
+	conn, err := net.Dial("udp", "192.0.2.1:80")
+	if err != nil {
+		return "127.0.0.1"
+	}
+	defer conn.Close()
+	if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok && addr.IP != nil {
+		return addr.IP.String()
+	}
+	return "127.0.0.1"
+}
+
+// Load reads environment variables and persists/loads settings.json.
+func Load() (*Config, error) {
+	hostIP := envStr("HOST_IP", "")
+	if hostIP == "" {
+		hostIP = detectLocalIP()
+	}
+	cfg := &Config{
+		WebPort:      envInt("WEB_PORT", 8868),
+		KCPPortBase:  envInt("KCP_PORT_BASE", 49521),
+		SMBPortBase:  envInt("SMB_PORT_BASE", 1446),
+		SMBInnerBase: envInt("SMB_INNER_BASE", 24460),
+		DataDir:      envStr("DATA_DIR", "/data"),
+		BackupDir:    envStr("BACKUP_DIR", "/backups"),
+		RunDir:       envStr("RUN_DIR", "/run/hypervault"),
+		PythonBin:    envStr("PYTHON_BIN", "python3"),
+		EngineDir:    envStr("ENGINE_DIR", "/opt/hypervault/engine"),
+		HostIP:       hostIP,
+		Timezone:     envStr("TZ", "Asia/Shanghai"),
+		EnvWebUser:   envStr("WEB_USER", "admin"),
+		EnvWebPass:   os.Getenv("WEB_PASSWORD"),
+		Settings: Settings{
+			DisplayName:  envStr("DISPLAY_NAME", "HyperVault NAS"),
+			WebUser:      envStr("WEB_USER", "admin"),
+			AuthRequired: false,
+			AllowCIDRs:   defaultAllowCIDRs(),
+			Retention: RetentionPolicy{
+				Enabled:      false,
+				ScheduleTime: "03:30",
+				KeepCount:    7,
+				MaxAgeDays:   0,
+				MoveToTrash:  true,
+			},
+		},
+	}
+
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(cfg.BackupDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(cfg.RunDir, "samba"), 0o700); err != nil {
+		return nil, err
+	}
+
+	settingsPath := cfg.SettingsPath()
+	if data, err := os.ReadFile(settingsPath); err == nil {
+		var loaded Settings
+		if json.Unmarshal(data, &loaded) == nil {
+			if loaded.DisplayName != "" {
+				cfg.Settings.DisplayName = loaded.DisplayName
+			}
+			if loaded.WebUser != "" {
+				cfg.Settings.WebUser = loaded.WebUser
+			}
+			cfg.Settings.PasswordHash = loaded.PasswordHash
+			cfg.Settings.AuthRequired = loaded.AuthRequired
+			if len(loaded.AllowCIDRs) > 0 {
+				cfg.Settings.AllowCIDRs = loaded.AllowCIDRs
+			}
+			if loaded.Retention.ScheduleTime != "" {
+				cfg.Settings.Retention = loaded.Retention
+			}
+			cfg.Settings.LastScheduled = loaded.LastScheduled
+		}
+	}
+	return cfg, nil
+}
+
+func (c *Config) SettingsPath() string {
+	return filepath.Join(c.DataDir, "settings.json")
+}
+
+func (c *Config) GetSettings() Settings {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	cp := c.Settings
+	cp.AllowCIDRs = append([]string(nil), c.Settings.AllowCIDRs...)
+	return cp
+}
+
+func (c *Config) UpdateSettings(fn func(*Settings)) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fn(&c.Settings)
+	return c.saveLocked()
+}
+
+func (c *Config) saveLocked() error {
+	raw, err := json.MarshalIndent(c.Settings, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := c.SettingsPath() + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, c.SettingsPath())
+}
