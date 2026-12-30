@@ -250,3 +250,27 @@ def test_account_pair_mirrors_hyperos4_f1_f2_envelope_and_decodes_peer_error():
     )
     with pytest.raises(AuthError, match="code=3.*invalid msg type"):
         server2.handle_frame(err_env)
+
+
+def test_account_auth_non_pair_envelope_triggers_fallback_and_encodes_error():
+    from hypervault_engine import protobuf_wire as pb
+    from hypervault_engine.auth import AuthFallbackNeeded, _decode_pair_envelope, encode_auth_error
+
+    ca_cert, ca_key = _make_shared_ca()
+    uid = "100008888"
+    nas_der, nas_key = make_leaf_with_ca(ca_cert, ca_key, uid, b"\x01" * 32, 20)
+    server = AccountPairServer(
+        user_id=uid, cert3_der=nas_der, private_key=nas_key, intermediates=[ca_cert], issue_ticket=False
+    )
+    non_pair = (
+        pb.encode_uint(1, 2)
+        + pb.encode_uint(2, 3)
+        + pb.encode_message(5, pb.encode_uint(1, 1) + pb.encode_uint(2, 1))
+    )
+    with pytest.raises(AuthFallbackNeeded) as exc_info:
+        server.handle_frame(non_pair)
+    assert exc_info.value.family == 2
+
+    err_wire = encode_auth_error(3, "fallback_pair", family=2)
+    with pytest.raises(AuthError, match="code=3.*fallback_pair"):
+        _decode_pair_envelope(err_wire)

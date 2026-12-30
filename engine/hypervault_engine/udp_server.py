@@ -16,9 +16,11 @@ from cryptography import x509
 from .auth import (
     AccountPairServer,
     AuthError,
+    AuthFallbackNeeded,
     ConnectionCipher,
     VerifiedKeyCache,
     build_uid_feature,
+    encode_auth_error,
     verify_uid_feature,
 )
 from .cloud_pki import DeviceIdentity
@@ -323,7 +325,7 @@ class HyperVaultUdpServer:
             resp = SyncResponse(
                 timestamp_ms=int(time.time() * 1000),
                 device=self._own_device_info(),
-                peer_connection_id=pf.connection_id,
+                peer_connection_id=8192,
                 status=0,
             )
             self._send_frame(
@@ -513,10 +515,34 @@ class HyperVaultUdpServer:
                     cert3_der=c3,
                     private_key=self.identity.private_key,
                     intermediates=self._intermediates(),
+                    issue_ticket=False,
                 )
             try:
                 reply_bytes = ls.auth_server.handle_frame(inner.auth_handshake.data)
-            except AuthError as exc:
+            except AuthFallbackNeeded as exc:
+                self._emit(
+                    "auth_fallback_sent",
+                    {
+                        "ip": peer.addr[0],
+                        "reason": str(exc),
+                        "frameLen": len(inner.auth_handshake.data),
+                        "shape": describe_protobuf_shape(inner.auth_handshake.data, max_depth=4),
+                    },
+                )
+                ls.auth_server = None
+                self._send_logical(
+                    peer,
+                    ls,
+                    LogiConnInnerFrame(
+                        frame_type=LOGI_AUTH_HANDSHAKE,
+                        auth_handshake=AuthHandshakeFrame(
+                            key_index=inner.auth_handshake.key_index,
+                            data=encode_auth_error(3, "fallback_pair", family=exc.family or 2),
+                        ),
+                    ),
+                )
+                return
+            except Exception as exc:
                 self._emit(
                     "auth_failed",
                     {
@@ -776,6 +802,15 @@ class HyperVaultUdpServer:
                                 "kcp_nonzero_initial_sn",
                                 {"ip": addr[0], "sn": sn, "conv": f"0x{conv:08x}"},
                             )
+                if peer.kcp.rcv_nxt == 0 and peer.peer_conn_id == 0 and not peer.authenticated and len(data) >= KCP_HEADER.size:
+                    s_conv, s_cmd, _s_frg, _s_wnd, _s_ts, s_sn, _s_una, s_len = KCP_HEADER.unpack_from(data, 0)
+                    if s_conv == peer.kcp.conv and s_cmd == CMD_PUSH and KCP_HEADER.size + s_len <= len(data) and s_sn > 0:
+                        self._peers.pop(addr, None)
+                        prev_drop = self._last_drop_log.get(f"stale:{addr[0]}", 0.0)
+                        if now_ts - prev_drop >= 10.0:
+                            self._last_drop_log[f"stale:{addr[0]}"] = now_ts
+                            self._emit("kcp_stale_session_dropped", {"ip": addr[0], "port": addr[1], "sn": s_sn})
+                        return
                 ack_before = len(peer.kcp._acklist)
                 msgs = peer.kcp.input(data)
                 ack_after = len(peer.kcp._acklist)

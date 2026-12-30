@@ -607,6 +607,37 @@ def test_udp_server_ascii_device_id_and_0x21_user_payload_mirror(tmp_path) -> No
         r = _exchange(sock, kcp, dec, addr, encode_mesh(DATA_TYPE_CONTROL, MiConnectFrame(logical=[lf_sync]).encode()))
         nas_lid = MiConnectFrame.decode(r[0].payload).logical[0].local_id
 
+        # Send stale sn=26 CMD_PUSH from a separate unknown socket -> dropped without ACK
+        from hypervault_engine.kcp import CMD_PUSH, KCP_HEADER
+        stale_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        stale_sock.settimeout(0.08)
+        try:
+            stale_pkt = KCP_HEADER.pack(KCP_CONV, CMD_PUSH, 0, 16, 1, 26, 0, 4) + b"\x00\x01\x02\x03"
+            stale_sock.sendto(stale_pkt, addr)
+            try:
+                stale_sock.recvfrom(1500)
+                raise AssertionError("stale sn>0 packet must not be ACKed")
+            except socket.timeout:
+                pass
+        finally:
+            stale_sock.close()
+
+        # Send non-f6 AccountAuth envelope first -> must return fallback error and NOT kill UDP thread
+        from hypervault_engine import protobuf_wire as pb
+        non_pair = pb.encode_uint(1, 2) + pb.encode_uint(2, 3) + pb.encode_message(5, pb.encode_uint(1, 1))
+        lf_bad = LogiConnFrame(
+            local_id=1,
+            remote_id=nas_lid,
+            logical_connection_id=1,
+            encrypted=False,
+            inner_wire=LogiConnInnerFrame(
+                frame_type=LOGI_AUTH_HANDSHAKE, auth_handshake=AuthHandshakeFrame(key_index=0, data=non_pair)
+            ).encode(),
+        )
+        rfb = _exchange(sock, kcp, dec, addr, encode_mesh(DATA_TYPE_LOGICAL, MiConnectFrame(logical=[lf_bad]).encode()))
+        fb_data = LogiConnInnerFrame.decode(MiConnectFrame.decode(rfb[0].payload).logical[0].inner_wire).auth_handshake.data
+        assert b"fallback_pair" in fb_data
+
         m1 = ap_client.start()
         lf1 = LogiConnFrame(
             local_id=1,

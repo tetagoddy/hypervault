@@ -33,6 +33,24 @@ class AuthError(RuntimeError):
     """Categorical authentication error that never leaks secrets or certificates."""
 
 
+class AuthFallbackNeeded(AuthError):
+    """Raised for non-AccountPair auth envelopes (e.g. cached-ticket AccountAuth)."""
+
+    def __init__(self, message: str, *, family: int = 2, env_type: int = 0) -> None:
+        super().__init__(message)
+        self.family = family
+        self.env_type = env_type
+
+
+def encode_auth_error(code: int, message: str, *, family: int = 2) -> bytes:
+    """Encode an AuthEnvelope ErrorMessage (f1=family, f2=1, f3={f1=code, f2=msg})."""
+    return (
+        pb.encode_uint(1, family)
+        + pb.encode_uint(2, 1)
+        + pb.encode_message(3, pb.encode_uint(1, code) + pb.encode_bytes(2, message.encode("utf-8")))
+    )
+
+
 # ---------------------------------------------------------------------------
 # AES-256-GCM record cipher (nonce 12B || ciphertext || tag 16B, empty AAD)
 # ---------------------------------------------------------------------------
@@ -347,24 +365,11 @@ def _decode_pair_envelope(data: bytes) -> Tuple[int, int, bool, int, int, Dict[i
             pair_field = 6
             pair_raw = cand
     if not pair_raw:
-        for fn, items in env.items():
-            if fn in (1, 2):
-                continue
-            last = items[-1]
-            if last.wire_type != pb.WIRE_BYTES or not isinstance(last.value, bytes):
-                continue
-            try:
-                pm_cand = pb.decode_map(last.value)
-            except pb.ProtobufError:
-                continue
-            if pb.first_uint(pm_cand, 1) in (1, 2, 3, 4) and any(
-                k in pm_cand and any(it.wire_type == pb.WIRE_BYTES for it in pm_cand[k]) for k in (2, 3, 4, 5)
-            ):
-                pair_field = fn
-                pair_raw = last.value
-                break
-    if not pair_raw:
-        raise AuthError(f"missing_pair_message_family_{family}")
+        raise AuthFallbackNeeded(
+            f"non_pair_auth_envelope(family={family},env_type={env_type})",
+            family=family,
+            env_type=env_type,
+        )
     pm = pb.decode_map(pair_raw)
     kind = pb.first_uint(pm, 1)
     return family, env_type, has_env_type, pair_field, kind, pm
@@ -402,12 +407,14 @@ class AccountPairServer:
         private_key: ec.EllipticCurvePrivateKey,
         intermediates: List[x509.Certificate],
         expected_peer_type: Optional[int] = None,
+        issue_ticket: bool = True,
     ) -> None:
         self._user_id = user_id
         self._cert3_der = cert3_der
         self._priv = private_key
         self._intermediates = list(intermediates)
         self._expected_peer_type = expected_peer_type
+        self._issue_ticket = issue_ticket
 
         self._state = "NEW"
         self._family: int = 1
@@ -451,9 +458,12 @@ class AccountPairServer:
                 self._cipher,
                 self._kp_type,
             ) = _decode_suite(pb.first_bytes(nm, 1))
-            f2_raw = pb.first_bytes(nm, 2)
-            if f2_raw:
-                self._peer_ticket_cap = pb.first_bool(pb.decode_map(f2_raw), 1)
+            if 2 in nm:
+                f2_last = nm[2][-1]
+                if f2_last.wire_type == pb.WIRE_BYTES and isinstance(f2_last.value, bytes):
+                    self._peer_ticket_cap = pb.first_bool(pb.decode_map(f2_last.value), 1)
+                elif f2_last.wire_type == pb.WIRE_VARINT:
+                    self._peer_ticket_cap = pb.first_bool(nm, 2)
 
             try:
                 peer_eph_pub = ec.EllipticCurvePublicKey.from_encoded_point(
@@ -476,6 +486,7 @@ class AccountPairServer:
             enc_cred = aes_gcm_seal(
                 self._ecdh_secret, _encode_credential(self._cert3_der, sig)
             )
+            issue_cap = bool(self._peer_ticket_cap and self._issue_ticket)
             reply_body = (
                 pb.encode_message(
                     1,
@@ -489,7 +500,7 @@ class AccountPairServer:
                     ),
                 )
                 + pb.encode_bytes(2, enc_cred)
-                + pb.encode_message(3, _encode_flag(self._peer_ticket_cap))
+                + pb.encode_message(3, _encode_flag(issue_cap))
                 + pb.encode_message(4, _encode_flag(False))
             )
             self._state = "WAIT_CLIENT_FINISHED"
@@ -538,11 +549,12 @@ class AccountPairServer:
             session_key = derive_hkdf_key(
                 SESSION_SALT, self._ecdh_secret, self._client_random, self._server_random
             )
+            issue_cap = bool(self._peer_ticket_cap and self._issue_ticket)
             ticket_key = (
                 derive_hkdf_key(
                     TICKET_SALT, self._ecdh_secret, self._client_random, self._server_random
                 )
-                if self._peer_ticket_cap
+                if issue_cap
                 else None
             )
             proof = aes_gcm_seal(session_key, self._ecdh_secret + self._server_pub)
