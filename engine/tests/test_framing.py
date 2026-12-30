@@ -8,6 +8,7 @@ from hypervault_engine import protobuf_wire as pb
 from hypervault_engine.framing import (
     DATA_TYPE_CONTROL,
     DATA_TYPE_ENCRYPTED_PAYLOAD,
+    DATA_TYPE_FLAGGED_PAYLOAD,
     PHYS_SYNC_REQ,
     DeviceInfo,
     MeshDecoder,
@@ -27,13 +28,50 @@ from hypervault_engine.framing import (
 def test_mesh_streaming_reassembly():
     f1 = encode_mesh(DATA_TYPE_CONTROL, b"alpha")
     f2 = encode_mesh(DATA_TYPE_CONTROL, b"beta-payload")
+    assert f1[0] == 0x09
+    assert encode_mesh(DATA_TYPE_ENCRYPTED_PAYLOAD, b"x")[0] == 0x11
+    assert encode_mesh(DATA_TYPE_FLAGGED_PAYLOAD, b"x")[0] == 0x15
     combined = f1 + f2
     dec = MeshDecoder()
     assert dec.feed(combined[:3]) == []
     out = dec.feed(combined[3:9])
-    assert len(out) == 1 and out[0].payload == b"alpha"
+    assert len(out) == 1 and out[0].payload == b"alpha" and out[0].raw_control == 0x09
     out2 = dec.feed(combined[9:])
     assert len(out2) == 1 and out2[0].payload == b"beta-payload"
+
+
+def test_mesh_0x09_real_hyperos4_ascii_device_info():
+    mc = MiConnectFrame(
+        version=0,
+        physical=PhysConnFrame(
+            connection_id=3965551484,
+            frame_type=PHYS_SYNC_REQ,
+            sync_request=SyncRequest(
+                timestamp_ms=1798612775524,
+                device=DeviceInfo(
+                    device_id=b"E76B6C32",
+                    has_account=True,
+                    account_id=b"61D5",
+                    device_type=1,
+                    name="tetaphone",
+                    os_version="OS4.0",
+                ),
+                peer_connection_id=3965551484,
+            ),
+        ),
+    )
+    wire = encode_mesh(DATA_TYPE_CONTROL, mc.encode())
+    assert wire[:2] == b"\x09\x04"
+    frames = MeshDecoder().feed(wire)
+    assert len(frames) == 1 and frames[0].data_type == DATA_TYPE_CONTROL and frames[0].raw_control == 0x09
+    decoded = MiConnectFrame.decode(frames[0].payload)
+    assert decoded.physical is not None and decoded.physical.sync_request is not None
+    dev = decoded.physical.sync_request.device
+    assert dev is not None
+    assert dev.device_id == b"E76B6C32"
+    assert dev.account_id == b"61D5"
+    assert dev.name == "tetaphone"
+    assert dev.os_version == "OS4.0"
 
 
 def test_hyperos4_sync_request_field8_and_unknown_fields_preserved():

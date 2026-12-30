@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import hashlib
 import secrets
 import time
@@ -162,8 +163,12 @@ def _load_cert(cert_bytes: bytes) -> x509.Certificate:
 
 
 def _check_validity(cert: x509.Certificate, now_unix: float) -> None:
-    before = cert.not_valid_before_utc.timestamp() if hasattr(cert, "not_valid_before_utc") else cert.not_valid_before.timestamp()
-    after = cert.not_valid_after_utc.timestamp() if hasattr(cert, "not_valid_after_utc") else cert.not_valid_after.timestamp()
+    if hasattr(cert, "not_valid_before_utc"):
+        before = cert.not_valid_before_utc.timestamp()
+        after = cert.not_valid_after_utc.timestamp()
+    else:
+        before = cert.not_valid_before.replace(tzinfo=timezone.utc).timestamp()
+        after = cert.not_valid_after.replace(tzinfo=timezone.utc).timestamp()
     if not (before <= now_unix <= after):
         raise AuthError("certificate_expired_or_not_yet_valid")
 

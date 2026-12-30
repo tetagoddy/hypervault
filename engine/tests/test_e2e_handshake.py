@@ -144,6 +144,10 @@ def test_full_hyperos4_loopback_handshake_and_dfs_rpc(tmp_path):
         mc_resp = MiConnectFrame.decode(replies[0].payload)
         assert mc_resp.physical is not None and mc_resp.physical.sync_response is not None
         assert mc_resp.physical.sync_response.status == 0
+        assert mc_resp.physical.sync_response.device is not None
+        assert mc_resp.physical.sync_response.device.device_id == ident.did_short.encode("ascii")
+        expected_acct_prefix = hashlib.sha256(uid.encode("utf-8")).digest()[:2].hex().upper().encode("ascii")
+        assert mc_resp.physical.sync_response.device.account_id == expected_acct_prefix
 
         # 2. Logical SyncInfo + 4-step AccountPair mutual auth
         phone_digest = bytes.fromhex("54efc73974a2") + b"\x22" * 26
@@ -509,6 +513,136 @@ def test_udp_server_adopts_dynamic_kcp_conv_and_hides_unsynced_peers(tmp_path) -
         assert mc.physical is not None and mc.physical.frame_type == PHYS_SYNC_RESP
         assert any(ev == "kcp_conv_adopted" and d.get("conv") == "0x00000001" for ev, d in events)
         assert len(server.peer_summaries()) == 1
+    finally:
+        sock.close()
+        server.stop()
+
+
+def test_udp_server_ascii_device_id_and_0x21_user_payload_mirror(tmp_path) -> None:
+    """Server must parse ASCII 8-char device_id and accept/echo 0x21 fallback user payload byte."""
+    from cryptography import x509
+
+    uid = "100009999"
+    ca_cert, ca_key = _make_shared_ca()
+    ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM)
+    nas_digest = b"\x55" * 32
+    nas_der, nas_key = make_leaf_with_ca(ca_cert, ca_key, uid, nas_digest, 20)
+    ident = DeviceIdentity(
+        root=tmp_path / "id_ascii",
+        device_digest=nas_digest,
+        uni_did="uni-nas-ascii",
+        private_key=nas_key,
+        cert2_pem=ca_pem,
+        cert3_pem=x509.load_der_x509_certificate(nas_der).public_bytes(serialization.Encoding.PEM),
+    )
+    storage = StorageAdapter(account_root=tmp_path / "bk_ascii", smb_user="hv", smb_password="pw", smb_port=1446)
+    server = HyperVaultUdpServer(
+        host_ip="127.0.0.1",
+        kcp_port=0,
+        user_id=uid,
+        identity=ident,
+        display_name="HV-Ascii",
+        storage=storage,
+    )
+    server.start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setblocking(False)
+    try:
+        addr = ("127.0.0.1", server.kcp_port)
+        kcp = KcpSession(conv=KCP_CONV)
+        dec = MeshDecoder()
+
+        sync_req = MiConnectFrame(
+            version=0,
+            physical=PhysConnFrame(
+                connection_id=77,
+                frame_type=PHYS_SYNC_REQ,
+                sync_request=SyncRequest(
+                    timestamp_ms=int(time.time() * 1000),
+                    device=DeviceInfo(
+                        device_id=b"E76B6C32",
+                        has_account=True,
+                        account_id=b"61D5",
+                        device_type=1,
+                        name="tetaphone",
+                        os_version="OS4.0",
+                    ),
+                    peer_connection_id=77,
+                ),
+            ),
+        )
+        frames = _exchange(sock, kcp, dec, addr, encode_mesh(DATA_TYPE_CONTROL, sync_req.encode()))
+        assert frames[0].raw_control == 0x09
+        summaries = server.peer_summaries()
+        assert len(summaries) == 1 and summaries[0]["deviceId"] == "e76b6c32"
+
+        # Establish authenticated logical session for 00150323
+        phone_digest = b"\x66" * 32
+        phone_der, phone_key = make_leaf_with_ca(ca_cert, ca_key, uid, phone_digest, 1)
+        ap_client = AccountPairClient(
+            user_id=uid, cert3_der=phone_der, private_key=phone_key, intermediates=[ca_cert]
+        )
+        sync_info = SyncInfo(service_name=NETWORKING_SERVICE_NAME, uid_feature_wire=build_uid_feature(uid))
+        lf_sync = LogiConnFrame(
+            local_id=1,
+            remote_id=0,
+            logical_connection_id=1,
+            encrypted=False,
+            inner_wire=LogiConnInnerFrame(frame_type=LOGI_SYNC_INFO, sync_info_wire=sync_info.encode()).encode(),
+        )
+        r = _exchange(sock, kcp, dec, addr, encode_mesh(DATA_TYPE_CONTROL, MiConnectFrame(logical=[lf_sync]).encode()))
+        nas_lid = MiConnectFrame.decode(r[0].payload).logical[0].local_id
+
+        m1 = ap_client.start()
+        lf1 = LogiConnFrame(
+            local_id=1,
+            remote_id=nas_lid,
+            logical_connection_id=1,
+            encrypted=False,
+            inner_wire=LogiConnInnerFrame(
+                frame_type=LOGI_AUTH_HANDSHAKE, auth_handshake=AuthHandshakeFrame(key_index=0, data=m1)
+            ).encode(),
+        )
+        r2 = _exchange(sock, kcp, dec, addr, encode_mesh(DATA_TYPE_CONTROL, MiConnectFrame(logical=[lf1]).encode()))
+        m2 = MiConnectFrame.decode(r2[0].payload).logical[0].inner_wire
+        m3 = ap_client.handle_server_notify(LogiConnInnerFrame.decode(m2).auth_handshake.data)
+        lf3 = LogiConnFrame(
+            local_id=1,
+            remote_id=nas_lid,
+            logical_connection_id=1,
+            encrypted=False,
+            inner_wire=LogiConnInnerFrame(
+                frame_type=LOGI_AUTH_HANDSHAKE, auth_handshake=AuthHandshakeFrame(key_index=0, data=m3)
+            ).encode(),
+        )
+        r4 = _exchange(sock, kcp, dec, addr, encode_mesh(DATA_TYPE_CONTROL, MiConnectFrame(logical=[lf3]).encode()))
+        m4 = MiConnectFrame.decode(r4[0].payload).logical[0].inner_wire
+        auth_res = ap_client.handle_server_finished(LogiConnInnerFrame.decode(m4).auth_handshake.data)
+        cipher = ConnectionCipher(auth_res.session_key)
+
+        # Send NetworkingSync using fallback raw_control=0x21 (data_type=8 under 2-bit shift)
+        net_env = build_networking_sync(
+            build_trusted_device_info(
+                device_name="tetaphone",
+                device_digest=phone_digest,
+                account_uid=uid,
+                kcp_port=40000,
+                host_ip="127.0.0.1",
+                uni_did="uni-phone",
+            )
+        )
+        wire = pack_logical_payload(DATA_TYPE_ENCRYPTED_PAYLOAD, nas_lid, net_env, encrypt_fn=cipher.encrypt)
+        replies = _exchange(sock, kcp, dec, addr, encode_mesh(8, wire, raw_control=0x21))
+        assert replies[0].raw_control == 0x21
+        _dest, plain, enc = unpack_logical_payload(
+            DATA_TYPE_ENCRYPTED_PAYLOAD,
+            replies[0].payload,
+            expected_destination_id=1,
+            decrypt_fn=cipher.decrypt,
+        )
+        assert enc is True
+        kind, meta = parse_networking_envelope(plain)
+        assert kind == 2 and meta is not None and meta.device_name == "HV-Ascii"
     finally:
         sock.close()
         server.stop()

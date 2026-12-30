@@ -51,15 +51,20 @@ class FramingError(ValueError):
 class MeshFrame:
     data_type: int
     payload: bytes
+    raw_control: int = 0
 
 
-def encode_mesh(data_type: int, payload: bytes) -> bytes:
-    if not 0 <= data_type <= 31:
-        raise FramingError("mesh data_type must fit in 5 bits")
+def encode_mesh(data_type: int, payload: bytes, *, raw_control: Optional[int] = None) -> bytes:
+    if raw_control is None:
+        if not 0 <= data_type <= 63:
+            raise FramingError("mesh data_type must fit in 6 bits")
+        control = 1 | (data_type << 2)
+    else:
+        control = raw_control & 0xFF
     total = len(payload) + 4
     if total > 0xFFFF:
         raise FramingError("mesh frame exceeds uint16 length limit")
-    header = bytes((1 | (data_type << 3), 4)) + struct.pack(">H", total)
+    header = bytes((control, 4)) + struct.pack(">H", total)
     return header + payload
 
 
@@ -80,7 +85,7 @@ class MeshDecoder:
         while len(self._buf) >= 4:
             control = self._buf[0]
             header_meta = self._buf[1]
-            version = control & 0x07
+            version = control & 0x03
             if version != 1:
                 self._closed = True
                 raise FramingError(f"unsupported mesh frame version: {version}")
@@ -96,7 +101,7 @@ class MeshDecoder:
                 break
             payload = bytes(self._buf[header_len:total])
             del self._buf[:total]
-            frames.append(MeshFrame(data_type=control >> 3, payload=payload))
+            frames.append(MeshFrame(data_type=control >> 2, payload=payload, raw_control=control))
         return frames
 
 

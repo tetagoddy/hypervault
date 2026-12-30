@@ -231,7 +231,7 @@ To support VLANs/mesh Wi-Fi that drop multicast, operators may configure up to 3
 ### 4.2 Mesh Stream Framing
 
 ```
-Byte 0:   (version & 0x07) | ((data_type & 0x1F) << 3)   # version = 1
+Byte 0:   (version & 0x03) | ((data_type & 0x3F) << 2)   # version = 1 (type 2 -> 0x09, 4 -> 0x11, 5 -> 0x15)
 Byte 1:   header_len                                      # encoder writes 4; decoder accepts 4..15 with upper nibble 0
 Bytes 2-3: BE16(total_len)                                # includes header_len; max 65535
 Bytes header_len..total_len: payload
@@ -253,7 +253,7 @@ Decoders **must** skip unknown protobuf field numbers and preserve bounded depth
 - `SyncRequest`: `1: timestamp_ms(uint64)`, `2: device(DeviceInfo)`, `3: peer_connection_id(uint32)`, `4: private_data(bytes)`, `5: medium_type_group(uint32)`, `6: network_info_wire(repeated bytes)`, `7: ext_options(PhysConnExtOptions)`, `8: unknown_8_wire(bytes)`
 - `SyncResponse`: `1: timestamp_ms(uint64)`, `2: device(DeviceInfo)`, `3: peer_connection_id(uint32)`, `4: private_data(bytes)`, `5: status(uint32)`, `6: network_info_wire(repeated bytes)`
 - `KeepAlive`: `1: timestamp_ms(uint64)`, `2: flag(uint32)`, `3: peer_timestamp_ms(uint64)`, `4: unknown_4(uint32)`
-- `DeviceInfo`: `1: unknown_1(uint32)`, `2: device_id(bytes)`, `3: has_account(bool)`, `4: account_id(bytes)`, `5: device_type(uint32=20)`, `6: name(string)`, `7: unknown_7(int32)`, `8: os_version(string)`, `9: unknown_9(uint32)`, `10: wifi_capabilities_wire(bytes)`, `11: lyra_version(string)`, `12: detail_state_wire(bytes)`
+- `DeviceInfo`: `1: unknown_1(uint32)`, `2: device_id(bytes, 8-byte uppercase ASCII hex short ID)`, `3: has_account(bool)`, `4: account_id(bytes, 4-byte uppercase ASCII hex account digest prefix)`, `5: device_type(uint32=20)`, `6: name(string)`, `7: unknown_7(int32)`, `8: os_version(string)`, `9: unknown_9(uint32)`, `10: wifi_capabilities_wire(bytes)`, `11: lyra_version(string)`, `12: detail_state_wire(bytes)`
 - `LogiConnFrame`: `1: local_id(uint32)`, `2: remote_id(uint32)`, `3: logical_connection_id(uint32)`, `4: encrypted(bool)`, `5: inner_wire(bytes)`
 - `LogiConnInnerFrame`: `1: frame_type(int32: 1=request, 2=response, 3=response_ack, 4=disconnect, 5=sync_info, 6=auth_handshake)`, `2: request(LogiRequest)`, `3: response(LogiResponse)`, `4: response_ack(LogiResponseAck)`, `5: disconnect(Disconnect)`, `6: sync_info_wire(bytes)`, `7: auth_handshake(AuthHandshakeFrame)`, `8: upgrade_wire(bytes)`
 - `LogiRequest`: `1: peer_confirm(bool)`, `2: service_name(string)`, `3: private_data(bytes)`, `4: trust_level(uint32)`, `5: unknown_5(uint32)`, `6: user_medium_type(uint32)`, `7: support_no_security(bool)`, `10: options_wire(bytes)`

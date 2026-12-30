@@ -94,6 +94,9 @@ class LogicalSession:
     server_channel_id: int = 0
     dfs_endpoint: Optional[DfsDataEndpoint] = None
     rpc_service: Optional[DfsRpcService] = None
+    user_mesh_control: Optional[int] = None
+    user_mesh_type: int = DATA_TYPE_ENCRYPTED_PAYLOAD
+    user_payload_traced: bool = False
 
 
 @dataclass
@@ -184,10 +187,11 @@ class HyperVaultUdpServer:
         return []
 
     def _own_device_info(self) -> DeviceInfo:
+        acct_prefix = hashlib.sha256(self.user_id.encode("utf-8")).digest()[:2].hex().upper().encode("ascii")
         return DeviceInfo(
-            device_id=self.identity.device_digest,
+            device_id=self.identity.did_short.encode("ascii"),
             has_account=True,
-            account_id=hashlib.sha256(self.user_id.encode("utf-8")).digest(),
+            account_id=acct_prefix,
             device_type=self.identity.device_type,
             name=self.display_name,
             os_version="1.0",
@@ -285,13 +289,13 @@ class HyperVaultUdpServer:
     def _send_user_payload(self, peer: PeerState, ls: LogicalSession, payload: bytes) -> None:
         assert ls.cipher is not None
         wire = pack_logical_payload(
-            DATA_TYPE_ENCRYPTED_PAYLOAD,
+            ls.user_mesh_type,
             ls.remote_id & 0xFF,
             payload,
             encrypt_fn=ls.cipher.encrypt,
             encrypted=True,
         )
-        peer.kcp.send(encode_mesh(DATA_TYPE_ENCRYPTED_PAYLOAD, wire))
+        peer.kcp.send(encode_mesh(ls.user_mesh_type, wire, raw_control=ls.user_mesh_control))
 
     def _handle_physical(self, peer: PeerState, pf: PhysConnFrame) -> None:
         if pf.frame_type == PHYS_SYNC_REQ and pf.sync_request is not None:
@@ -303,7 +307,10 @@ class HyperVaultUdpServer:
                 if dev.os_version:
                     peer.metadata.os_version = dev.os_version
                 if dev.device_id:
-                    peer.metadata.device_id_short = dev.device_id[:4].hex().lower()
+                    if len(dev.device_id) == 8 and all(c in b"0123456789abcdefABCDEF" for c in dev.device_id):
+                        peer.metadata.device_id_short = dev.device_id.decode("ascii").lower()
+                    else:
+                        peer.metadata.device_id_short = dev.device_id[:4].hex().lower()
             resp = SyncResponse(
                 timestamp_ms=int(time.time() * 1000),
                 device=self._own_device_info(),
@@ -441,14 +448,35 @@ class HyperVaultUdpServer:
             except AuthError:
                 self._emit("logical_decrypt_error", {"reason": "bad_tag"})
                 return
-        inner = LogiConnInnerFrame.decode(inner_wire)
+        try:
+            inner = LogiConnInnerFrame.decode(inner_wire)
+        except Exception as exc:
+            self._emit("logical_decode_error", {"ip": peer.addr[0], "error": str(exc)})
+            return
 
         if inner.frame_type == LOGI_SYNC_INFO and inner.sync_info_wire:
-            si = SyncInfo.decode(inner.sync_info_wire)
+            try:
+                si = SyncInfo.decode(inner.sync_info_wire)
+            except Exception as exc:
+                self._emit("logical_decode_error", {"ip": peer.addr[0], "error": str(exc)})
+                return
             if si.service_name:
                 ls.service_name = si.service_name
+            self._emit(
+                "logical_sync_info",
+                {
+                    "ip": peer.addr[0],
+                    "service": ls.service_name,
+                    "trustLevel": si.trust_level,
+                    "hasUidFeat": bool(si.uid_feature_wire),
+                    "hasCached": bool(si.cached_inner_wire),
+                },
+            )
             if si.uid_feature_wire and not verify_uid_feature(si.uid_feature_wire, self.user_id):
-                self._emit("account_mismatch_rejected", {"ip": peer.addr[0]})
+                self._emit(
+                    "account_mismatch_rejected",
+                    {"ip": peer.addr[0], "uidFeatLen": len(si.uid_feature_wire)},
+                )
                 self._send_logical(peer, ls, LogiConnInnerFrame(frame_type=LOGI_DISCONNECT, disconnect_status=1))
                 return
             # Always negotiate a fresh 4-step AccountPair handshake on reconnect so
@@ -478,7 +506,10 @@ class HyperVaultUdpServer:
             try:
                 reply_bytes = ls.auth_server.handle_frame(inner.auth_handshake.data)
             except AuthError as exc:
-                self._emit("auth_failed", {"reason": str(exc)})
+                self._emit(
+                    "auth_failed",
+                    {"ip": peer.addr[0], "reason": str(exc), "frameLen": len(inner.auth_handshake.data)},
+                )
                 return
             self._send_logical(
                 peer,
@@ -488,6 +519,7 @@ class HyperVaultUdpServer:
                     auth_handshake=AuthHandshakeFrame(key_index=inner.auth_handshake.key_index, data=reply_bytes),
                 ),
             )
+            self._emit("auth_step", {"ip": peer.addr[0], "service": ls.service_name, "state": ls.auth_server._state})
             if ls.auth_server.complete and ls.auth_server.result is not None:
                 res = ls.auth_server.result
                 ls.cipher = ConnectionCipher(res.session_key)
@@ -500,6 +532,10 @@ class HyperVaultUdpServer:
 
         if inner.frame_type == LOGI_REQUEST and inner.request is not None:
             ls.service_name = inner.request.service_name or ls.service_name
+            self._emit(
+                "logical_request",
+                {"ip": peer.addr[0], "service": ls.service_name, "privLen": len(inner.request.private_data)},
+            )
             resp_priv = b""
             if ls.service_name in (DFS_LOGICAL_SERVICE, FILE_LOGICAL_SERVICE) and inner.request.private_data:
                 try:
@@ -533,22 +569,65 @@ class HyperVaultUdpServer:
                 ls.rpc_service.close()
             peer.logical.pop(ls.local_id, None)
 
-    def _handle_user_payload(self, peer: PeerState, data_type: int, wire: bytes) -> None:
+    def _handle_user_payload(
+        self, peer: PeerState, data_type: int, wire: bytes, *, raw_control: int = 0
+    ) -> None:
         if not wire:
             return
+        if data_type == 8:
+            effective_type = DATA_TYPE_ENCRYPTED_PAYLOAD
+        elif data_type == 10:
+            effective_type = DATA_TYPE_FLAGGED_PAYLOAD
+        else:
+            effective_type = data_type
         dest_id = wire[0]
         ls = peer.logical.get(dest_id)
         if ls is None or ls.cipher is None:
+            self._emit(
+                "user_payload_error",
+                {
+                    "ip": peer.addr[0],
+                    "reason": "no_session_or_cipher",
+                    "destId": dest_id,
+                    "rawControl": f"0x{raw_control:02x}",
+                    "len": len(wire),
+                },
+            )
             return
         try:
             _dest, body, _is_enc = unpack_logical_payload(
-                data_type,
+                effective_type,
                 wire,
                 expected_destination_id=dest_id,
                 decrypt_fn=ls.cipher.decrypt,
             )
-        except Exception:
+        except Exception as exc:
+            self._emit(
+                "user_payload_error",
+                {
+                    "ip": peer.addr[0],
+                    "service": ls.service_name,
+                    "reason": str(exc),
+                    "rawControl": f"0x{raw_control:02x}",
+                    "len": len(wire),
+                },
+            )
             return
+
+        ls.user_mesh_control = raw_control if raw_control else None
+        ls.user_mesh_type = effective_type
+        if not ls.user_payload_traced:
+            ls.user_payload_traced = True
+            self._emit(
+                "mesh_user_payload_rx",
+                {
+                    "ip": peer.addr[0],
+                    "service": ls.service_name,
+                    "rawControl": f"0x{raw_control:02x}",
+                    "dataType": data_type,
+                    "len": len(wire),
+                },
+            )
 
         if ls.service_name == NETWORKING_SERVICE_NAME:
             try:
@@ -566,7 +645,15 @@ class HyperVaultUdpServer:
                         peer.metadata.device_id_short = meta.device_id_short
                 reply = build_networking_reply(self._own_trusted_info())
                 self._send_user_payload(peer, ls, reply)
-                self._emit("networking_sync_replied", {"ip": peer.addr[0]})
+                self._emit(
+                    "networking_sync_replied",
+                    {
+                        "ip": peer.addr[0],
+                        "marketName": peer.metadata.market_name,
+                        "model": peer.metadata.model_name,
+                        "deviceId": peer.metadata.device_id_short,
+                    },
+                )
             except Exception as exc:
                 self._emit("networking_sync_error", {"error": str(exc)})
             return
@@ -598,6 +685,9 @@ class HyperVaultUdpServer:
                         self._send_user_payload(peer, ls, out)
             except Exception as exc:
                 self._emit("dfs_channel_error", {"error": str(exc)})
+            return
+
+        self._emit("user_payload_unhandled_service", {"ip": peer.addr[0], "service": ls.service_name})
 
     def _process_datagram(self, addr: Tuple[str, int], data: bytes) -> None:
         with self._lock:
@@ -713,13 +803,14 @@ class HyperVaultUdpServer:
                                 self._handle_physical(peer, mc.physical)
                             for lf in mc.logical:
                                 self._handle_logical(peer, lf)
-                        elif mf.data_type in (DATA_TYPE_ENCRYPTED_PAYLOAD, DATA_TYPE_FLAGGED_PAYLOAD):
-                            self._handle_user_payload(peer, mf.data_type, mf.payload)
+                        elif mf.data_type in (DATA_TYPE_ENCRYPTED_PAYLOAD, DATA_TYPE_FLAGGED_PAYLOAD, 8, 10):
+                            self._handle_user_payload(peer, mf.data_type, mf.payload, raw_control=mf.raw_control)
                         else:
                             self._emit(
                                 "mesh_unhandled_type",
                                 {
                                     "ip": addr[0],
+                                    "rawControl": f"0x{mf.raw_control:02x}",
                                     "dataType": mf.data_type,
                                     "payloadLen": len(mf.payload),
                                     "payloadHead": mf.payload[:64].hex(),
