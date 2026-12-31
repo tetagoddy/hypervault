@@ -22,11 +22,17 @@ import (
 
 // DescriptorItem describes one backup entry parsed from descript.xml.
 type DescriptorItem struct {
-	Name        string `json:"name"`
-	PackageName string `json:"packageName,omitempty"`
-	FileName    string `json:"fileName"`
-	Size        int64  `json:"size"`
-	MD5         string `json:"md5,omitempty"`
+	Name           string `json:"name"`
+	PackageName    string `json:"packageName,omitempty"`
+	FileName       string `json:"fileName"`
+	Size           int64  `json:"size"`
+	MD5            string `json:"md5,omitempty"`
+	BakType        string `json:"bakType,omitempty"`
+	Feature        string `json:"feature,omitempty"`
+	SplitFile      string `json:"splitFile,omitempty"`
+	SplitFileSize  int64  `json:"splitFileSize,omitempty"`
+	TotalChunks    int    `json:"totalChunks,omitempty"`
+	ZipTotalChunks int    `json:"zipTotalChunks,omitempty"`
 }
 
 // Descriptor holds parsed metadata for a HyperOS backup snapshot.
@@ -106,6 +112,7 @@ func ParseDescriptor(path string) (Descriptor, error) {
 	dec := xml.NewDecoder(strings.NewReader(string(raw)))
 	var currentItem *DescriptorItem
 	var currentTag string
+	var hasRelativeFile bool
 
 	for {
 		tok, err := dec.Token()
@@ -121,14 +128,18 @@ func ParseDescriptor(path string) (Descriptor, error) {
 			currentTag = name
 			if name == "package" || name == "item" || name == "app" || name == "bak" || name == "file" {
 				item := DescriptorItem{}
+				hasRelativeFile = false
 				for _, attr := range t.Attr {
 					ak := strings.ToLower(attr.Name.Local)
 					switch ak {
 					case "name", "filename", "path", "bakfile":
 						if item.FileName == "" {
 							item.FileName = attr.Value
+							if !strings.HasPrefix(attr.Value, "/") {
+								hasRelativeFile = true
+							}
 						}
-					case "appname", "label", "title":
+					case "appname", "label", "title", "displayname":
 						item.Name = attr.Value
 					case "packagename", "pkg":
 						item.PackageName = attr.Value
@@ -168,10 +179,13 @@ func ParseDescriptor(path string) (Descriptor, error) {
 			if currentItem != nil {
 				switch currentTag {
 				case "bakfile", "filename", "file", "path":
-					if currentItem.FileName == "" {
+					if !strings.HasPrefix(val, "/") {
+						currentItem.FileName = val
+						hasRelativeFile = true
+					} else if !hasRelativeFile && currentItem.FileName == "" {
 						currentItem.FileName = val
 					}
-				case "appname", "name", "label":
+				case "displayname", "appname", "name", "label":
 					if currentItem.Name == "" {
 						currentItem.Name = val
 					}
@@ -183,11 +197,37 @@ func ParseDescriptor(path string) (Descriptor, error) {
 					}
 				case "md5", "checksum":
 					currentItem.MD5 = strings.ToLower(val)
+				case "baktype":
+					currentItem.BakType = val
+				case "feature":
+					currentItem.Feature = val
+				case "splitfile":
+					if !strings.HasPrefix(val, "/") {
+						currentItem.SplitFile = val
+					}
+				case "splitfilesize":
+					if n, err := strconv.ParseInt(val, 10, 64); err == nil {
+						currentItem.SplitFileSize = n
+					}
+				case "totalchunks":
+					if n, err := strconv.Atoi(val); err == nil {
+						currentItem.TotalChunks = n
+					}
+				case "ziptotalchunks":
+					if n, err := strconv.Atoi(val); err == nil {
+						currentItem.ZipTotalChunks = n
+					}
 				}
 			} else {
 				switch currentTag {
-				case "devicename", "device":
+				case "devicename":
 					desc.DeviceName = val
+				case "device":
+					if desc.DeviceName == "" {
+						desc.DeviceName = val
+					}
+				case "miuiversion":
+					desc.OSVersion = val
 				case "miui_version", "osversion", "version":
 					if desc.OSVersion == "" {
 						desc.OSVersion = val
@@ -203,6 +243,32 @@ func ParseDescriptor(path string) (Descriptor, error) {
 		case xml.EndElement:
 			name := strings.ToLower(t.Name.Local)
 			if currentItem != nil && (name == "package" || name == "item" || name == "app" || name == "bak" || name == "file") {
+				if currentItem.PackageName == "files_for_backup" || (strings.HasPrefix(currentItem.FileName, "/") && (currentItem.BakType == "5" || currentItem.BakType == "6" || currentItem.BakType == "7" || currentItem.BakType == "8")) {
+					switch currentItem.BakType {
+					case "5":
+						currentItem.FileName = "backup_image.zip"
+						if currentItem.Name == "" {
+							currentItem.Name = "图片"
+						}
+					case "6":
+						currentItem.FileName = "backup_audio.zip"
+						if currentItem.Name == "" {
+							currentItem.Name = "音频"
+						}
+					case "7":
+						currentItem.FileName = "backup_video.zip"
+						if currentItem.Name == "" {
+							currentItem.Name = "视频"
+						}
+					case "8":
+						currentItem.FileName = "backup_doc.zip"
+						if currentItem.Name == "" {
+							currentItem.Name = "文档"
+						}
+					}
+				} else if strings.HasPrefix(currentItem.FileName, "/") {
+					currentItem.FileName = filepath.Base(currentItem.FileName)
+				}
 				if currentItem.FileName != "" {
 					if currentItem.Name == "" {
 						currentItem.Name = currentItem.FileName
@@ -210,6 +276,7 @@ func ParseDescriptor(path string) (Descriptor, error) {
 					desc.Items = append(desc.Items, *currentItem)
 				}
 				currentItem = nil
+				hasRelativeFile = false
 			}
 			currentTag = ""
 		}
@@ -397,44 +464,100 @@ func VerifySnapshot(snapshotPath string, checkMD5 bool) (VerifyReport, error) {
 		sort.Slice(items, func(i, j int) bool { return items[i].FileName < items[j].FileName })
 	}
 
+	type verifyTarget struct {
+		fileName       string
+		displayName    string
+		md5            string
+		expectedBytes  int64
+		expectedChunks int
+		missingMsg     string
+	}
+	targets := make([]verifyTarget, 0, len(items))
+	for _, it := range items {
+		disp := it.Name
+		if disp == "" {
+			disp = it.FileName
+		}
+		expChunks := it.TotalChunks
+		if it.PackageName == "files_for_backup" && it.ZipTotalChunks > 0 {
+			expChunks = it.ZipTotalChunks
+		}
+		targets = append(targets, verifyTarget{
+			fileName:       it.FileName,
+			displayName:    disp,
+			md5:            it.MD5,
+			expectedBytes:  it.Size,
+			expectedChunks: expChunks,
+			missingMsg:     "declared file or chunks not found",
+		})
+		if it.PackageName == "com.tencent.mm" {
+			_, hasSingle := fileSizes["backup_wechat.zip"]
+			_, hasChunked := chunkGroups["backup_wechat.zip"]
+			if it.ZipTotalChunks > 0 || hasSingle || hasChunked {
+				targets = append(targets, verifyTarget{
+					fileName:       "backup_wechat.zip",
+					displayName:    disp + " (媒体数据)",
+					expectedChunks: it.ZipTotalChunks,
+					missingMsg:     "declared file or chunks not found",
+				})
+			}
+		} else if it.PackageName == "com.tencent.mobileqq" {
+			_, hasSingle := fileSizes["backup_qq.zip"]
+			_, hasChunked := chunkGroups["backup_qq.zip"]
+			if it.ZipTotalChunks > 0 || hasSingle || hasChunked {
+				targets = append(targets, verifyTarget{
+					fileName:       "backup_qq.zip",
+					displayName:    disp + " (媒体数据)",
+					expectedChunks: it.ZipTotalChunks,
+					missingMsg:     "declared file or chunks not found",
+				})
+			}
+		}
+		if it.SplitFile != "" {
+			targets = append(targets, verifyTarget{
+				fileName:      it.SplitFile,
+				displayName:   disp + " (分包 APK)",
+				expectedBytes: it.SplitFileSize,
+				missingMsg:    "split APK (.split) missing (app data .bak intact)",
+			})
+		}
+	}
+
 	report := VerifyReport{
 		SnapshotPath: snapshotPath,
 		CheckedAt:    time.Now().UTC().Format(time.RFC3339),
-		Items:        make([]VerifyItemResult, 0, len(items)),
+		Items:        make([]VerifyItemResult, 0, len(targets)),
 	}
 
-	for _, it := range items {
+	for _, t := range targets {
 		res := VerifyItemResult{
-			FileName:      it.FileName,
-			DisplayName:   it.Name,
-			ExpectedBytes: it.Size,
-		}
-		if res.DisplayName == "" {
-			res.DisplayName = it.FileName
+			FileName:      t.fileName,
+			DisplayName:   t.displayName,
+			ExpectedBytes: t.expectedBytes,
 		}
 
 		// Direct exact file match
-		if sz, ok := fileSizes[it.FileName]; ok {
+		if sz, ok := fileSizes[t.fileName]; ok {
 			res.Mode = "single"
 			res.ChunkCount = 1
 			res.ActualBytes = sz
-			res.OK = it.Size <= 0 || sz == it.Size
+			res.OK = t.expectedBytes <= 0 || sz == t.expectedBytes
 			if !res.OK {
-				res.Error = fmt.Sprintf("size mismatch: got %d want %d", sz, it.Size)
-			} else if checkMD5 && it.MD5 != "" {
-				sum, err := streamMD5Files([]string{filepath.Join(snapshotPath, it.FileName)})
+				res.Error = fmt.Sprintf("size mismatch: got %d want %d", sz, t.expectedBytes)
+			} else if checkMD5 && t.md5 != "" {
+				sum, err := streamMD5Files([]string{filepath.Join(snapshotPath, t.fileName)})
 				if err != nil {
 					res.OK = false
 					res.Error = err.Error()
 				} else {
 					res.MD5 = sum
-					if sum != it.MD5 {
+					if sum != t.md5 {
 						res.OK = false
-						res.Error = fmt.Sprintf("md5 mismatch: got %s want %s", sum, it.MD5)
+						res.Error = fmt.Sprintf("md5 mismatch: got %s want %s", sum, t.md5)
 					}
 				}
 			}
-		} else if chunks, ok := chunkGroups[it.FileName]; ok {
+		} else if chunks, ok := chunkGroups[t.fileName]; ok {
 			res.Mode = "chunked"
 			res.ChunkCount = len(chunks)
 			var ordered []string
@@ -453,21 +576,24 @@ func VerifySnapshot(snapshotPath string, checkMD5 bool) (VerifyReport, error) {
 			res.ActualBytes = total
 			if gap {
 				res.OK = false
-			} else if it.Size > 0 && total != it.Size {
+			} else if t.expectedChunks > 0 && len(chunks) != t.expectedChunks {
 				res.OK = false
-				res.Error = fmt.Sprintf("chunked size mismatch: got %d want %d", total, it.Size)
+				res.Error = fmt.Sprintf("chunk count mismatch: got %d want %d", len(chunks), t.expectedChunks)
+			} else if t.expectedBytes > 0 && total != t.expectedBytes {
+				res.OK = false
+				res.Error = fmt.Sprintf("chunked size mismatch: got %d want %d", total, t.expectedBytes)
 			} else {
 				res.OK = true
-				if checkMD5 && it.MD5 != "" {
+				if checkMD5 && t.md5 != "" {
 					sum, err := streamMD5Files(ordered)
 					if err != nil {
 						res.OK = false
 						res.Error = err.Error()
 					} else {
 						res.MD5 = sum
-						if sum != it.MD5 {
+						if sum != t.md5 {
 							res.OK = false
-							res.Error = fmt.Sprintf("chunked md5 mismatch: got %s want %s", sum, it.MD5)
+							res.Error = fmt.Sprintf("chunked md5 mismatch: got %s want %s", sum, t.md5)
 						}
 					}
 				}
@@ -475,7 +601,7 @@ func VerifySnapshot(snapshotPath string, checkMD5 bool) (VerifyReport, error) {
 		} else {
 			res.Mode = "missing"
 			res.OK = false
-			res.Error = "declared file or chunks not found"
+			res.Error = t.missingMsg
 		}
 
 		report.TotalItems++

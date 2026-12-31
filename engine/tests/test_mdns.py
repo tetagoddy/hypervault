@@ -27,7 +27,7 @@ def test_app_data_roundtrip():
     raw = build_app_data(
         digest,
         kcp_port=49521,
-        display_name="HyperVault 群晖",
+        display_name="HyperVault 备份",
         account_uid=uid,
         state_version=7,
     )
@@ -38,7 +38,7 @@ def test_app_data_roundtrip():
     assert parsed.account_digest_prefix == hashlib.sha256(uid.encode("utf-8")).digest()[:2]
     assert parsed.kcp_port == 49521
     assert parsed.state_version == 7
-    assert parsed.display_name == "HyperVault 群晖"
+    assert parsed.display_name == "HyperVault 备份"
     tlv0 = next(t for t in parsed.tlvs if t.tag == 0x00)
     assert tlv0.value == bytes((0x01, 0x04))
 
@@ -48,7 +48,7 @@ def test_app_data_txt_fits_255_bytes_even_with_long_name():
     raw = build_app_data(
         digest,
         kcp_port=49522,
-        display_name="超级无敌特别长的群晖备份服务器名称" * 4,
+        display_name="超级无敌特别长的家用备份服务器名称" * 4,
         account_uid="100001234",
     )
     assert len(b"AppData=" + base64.b64encode(raw)) <= 255

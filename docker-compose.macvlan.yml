@@ -4,7 +4,7 @@ name: hypervault-macvlan
 # Adjust parent interface (e.g. eth0 / ovs_eth0), subnet, gateway, and ipv4_address.
 services:
   hypervault:
-    image: hypervault:0.3.20
+    image: ghcr.io/tetagoddy/hypervault:latest
     container_name: hypervault
     restart: unless-stopped
     stop_grace_period: 30s
@@ -13,8 +13,9 @@ services:
     cap_add:
       - SYS_ADMIN
     environment:
-      PUID: "1026"
-      PGID: "100"
+      # Run 'id -u' and 'id -g' on your host; Synology DSM typical default is 1026 / 100
+      PUID: "1000"
+      PGID: "1000"
       WEB_PORT: "8868"
       KCP_PORT_BASE: "49521"
       SMB_PORT_BASE: "1446"
@@ -24,8 +25,9 @@ services:
       WEB_ALLOW: "127.0.0.1/32 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ::1/128"
       TZ: Asia/Shanghai
     volumes:
-      - /volume1/docker/hypervault/data:/data
-      - /volume1/docker/hypervault/backups:/backups
+      # On Synology DSM, e.g. /volume1/docker/hypervault/data:/data and /volume1/docker/hypervault/backups:/backups
+      - ./data:/data
+      - ./backups:/backups
     networks:
       hv_macvlan:
         ipv4_address: 192.168.1.240

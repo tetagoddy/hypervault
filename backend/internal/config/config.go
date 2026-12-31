@@ -10,7 +10,7 @@ import (
 	"sync"
 )
 
-const Version = "0.3.20"
+const Version = "0.3.21"
 
 // ProtocolSettings configures engine timeouts, keepalives, and device visibility.
 type ProtocolSettings struct {
