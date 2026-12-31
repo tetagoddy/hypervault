@@ -319,11 +319,11 @@ def test_full_hyperos4_loopback_handshake_and_dfs_rpc(tmp_path):
                 {"jsonrpc": "2.0", "id": 2, "method": "distributedfile.getPathInfo", "params": ["54efc73974a2"]}
             )[0]
             dev_dfs = pinfo["result"][0]["mAbsolutePath"]
-            assert dev_dfs.startswith("/XiaomiStorage/backups/.devices/")
+            assert dev_dfs == "/XiaomiStorage"
 
             # Write a fake backup file, test isExist + getFileMd5
             sample_data = b"HyperOS4-Backup-Data" * 50
-            local_file = tmp_path / "backup_acct" / dev_dfs.removeprefix("/XiaomiStorage/") / "sample.bak"
+            local_file = tmp_path / "backup_acct" / "sample.bak"
             local_file.write_bytes(sample_data)
 
             ex = send_rpc(

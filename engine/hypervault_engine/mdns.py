@@ -400,7 +400,7 @@ class MdnsAdvertiser:
         if self._mcast_sock is not None:
             self._broadcast(self._build_packet())
 
-    def _build_packet(self) -> bytes:
+    def _build_packet(self, ttl: int = DEFAULT_TTL) -> bytes:
         with self._lock:
             return build_lyra_answer(
                 device_digest=self._device_digest,
@@ -410,6 +410,7 @@ class MdnsAdvertiser:
                 account_uid=self._account_uid,
                 state_version=self._state_version,
                 link_medium=self._link_medium,
+                ttl=ttl,
             )
 
     def _emit(self, event: str, data: dict) -> None:
@@ -467,6 +468,16 @@ class MdnsAdvertiser:
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
+        if self._mcast_sock is not None:
+            goodbye = self._build_packet(ttl=0)
+            for idx in range(2):
+                self._broadcast(goodbye)
+                if idx == 0:
+                    time.sleep(0.04)
+            self._emit(
+                "mdns_goodbye_sent",
+                {"host": self._host_ip, "kcpPort": self._kcp_port},
+            )
         for sock in (self._mcast_sock, self._ucast_sock):
             if sock is not None:
                 try:

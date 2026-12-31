@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hypervault-engine"
-version = "0.3.21"
+version = "0.4.0"
 description = "Clean-room HyperOS Smart Storage wire-protocol engine for HyperVault"
 license = {text = "MIT"}
 requires-python = ">=3.11"

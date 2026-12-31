@@ -3,6 +3,7 @@ export type ThemePref = 'system' | 'light' | 'dark';
 export type Page =
   | 'overview'
   | 'accounts'
+  | 'drive'
   | 'backups'
   | 'trash'
   | 'retention'
@@ -66,6 +67,7 @@ export interface Snapshot {
   kind: 'full' | 'app' | 'album';
   name: string;
   path: string;
+  relPath?: string;
   status: 'complete' | 'descriptor_only' | 'in_progress';
   hasDescriptor: boolean;
   hasEndMarker: boolean;
@@ -81,6 +83,31 @@ export interface AccountStorageItem {
   label: string;
   bytes: number;
   snapshotCount: number;
+}
+
+export interface StalledSnapshotItem {
+  id: string;
+  accountId: string;
+  deviceName: string;
+  name: string;
+  modTime: string;
+  ageMinutes: number;
+  totalBytes: number;
+}
+
+export interface DriveRoot {
+  id: string;
+  name: string;
+  kind: 'device' | 'account' | 'shared';
+  phoneSynced?: boolean;
+  accountId?: string;
+  deviceDir?: string;
+  deviceName?: string;
+  storageDirName?: string;
+  nasPath?: string;
+  smbHint: string;
+  totalBytes: number;
+  freeBytes: number;
 }
 
 export interface Overview {
@@ -106,6 +133,9 @@ export interface Overview {
   trashBytes?: number;
   lowSpaceWarnGb?: number;
   lowSpaceAlert?: boolean;
+  sharedAvailable?: boolean;
+  sharedDir?: string;
+  stalledSnapshots?: StalledSnapshotItem[];
 }
 
 export interface DescriptorItem {
@@ -114,6 +144,12 @@ export interface DescriptorItem {
   fileName: string;
   size: number;
   md5?: string;
+  bakType?: string;
+  feature?: string;
+  splitFile?: string;
+  splitFileSize?: number;
+  totalChunks?: number;
+  zipTotalChunks?: number;
 }
 
 export interface DescriptorData {
@@ -167,8 +203,12 @@ export interface RestoreTask {
 export interface TrashItem {
   id: string;
   accountId: string;
+  kind?: 'snapshot' | 'drive';
+  source?: 'web' | 'phone' | 'retention';
+  isDir?: boolean;
   deviceName: string;
   snapshotName: string;
+  originalPath?: string;
   originalRelPath: string;
   sizeBytes: number;
   deletedAt: string;
@@ -237,7 +277,10 @@ export interface SettingsData {
   webhook: WebhookConfig;
   protocol?: ProtocolSettings;
   dataDir: string;
+  storageDir?: string;
   backupDir: string;
+  sharedDir?: string;
+  sharedAvailable?: boolean;
   runDir: string;
   hostIp: string;
   kcpPortBase: number;
@@ -324,8 +367,9 @@ export function formatRelativeTime(iso: string): string {
 }
 
 export function relSnapshotPath(s: Snapshot): string {
+  if (s.relPath) return s.relPath;
   const kindDir = s.kind === 'full' ? '.AllBackup' : s.kind === 'app' ? '.AppBackup' : '';
-  return kindDir ? `backups/.devices/${s.deviceDir}/${kindDir}/${s.name}` : `backups/.devices/${s.deviceDir}/${s.name}`;
+  return kindDir ? `backups/devices/${s.deviceDir}/${kindDir}/${s.name}` : `backups/devices/${s.deviceDir}/${s.name}`;
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {

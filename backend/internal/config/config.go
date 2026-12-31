@@ -10,7 +10,7 @@ import (
 	"sync"
 )
 
-const Version = "0.3.21"
+const Version = "0.4.0"
 
 // ProtocolSettings configures engine timeouts, keepalives, and device visibility.
 type ProtocolSettings struct {
@@ -73,7 +73,9 @@ type Config struct {
 	SMBPortBase  int
 	SMBInnerBase int
 	DataDir      string
+	StorageDir   string
 	BackupDir    string
+	SharedDir    string
 	RunDir       string
 	PythonBin    string
 	EngineDir    string
@@ -131,13 +133,23 @@ func Load() (*Config, error) {
 	if hostIP == "" {
 		hostIP = detectLocalIP()
 	}
+	storageDir := strings.TrimSpace(os.Getenv("STORAGE_DIR"))
+	if storageDir == "" {
+		if fi, err := os.Stat("/storage"); err == nil && fi.IsDir() {
+			storageDir = "/storage"
+		} else {
+			storageDir = envStr("BACKUP_DIR", "/backups")
+		}
+	}
 	cfg := &Config{
 		WebPort:      envInt("WEB_PORT", 8868),
 		KCPPortBase:  envInt("KCP_PORT_BASE", 49521),
 		SMBPortBase:  envInt("SMB_PORT_BASE", 1446),
 		SMBInnerBase: envInt("SMB_INNER_BASE", 24460),
 		DataDir:      envStr("DATA_DIR", "/data"),
-		BackupDir:    envStr("BACKUP_DIR", "/backups"),
+		StorageDir:   storageDir,
+		BackupDir:    storageDir,
+		SharedDir:    envStr("SHARED_DIR", "/share"),
 		RunDir:       envStr("RUN_DIR", "/run/hypervault"),
 		PythonBin:    envStr("PYTHON_BIN", "python3"),
 		EngineDir:    envStr("ENGINE_DIR", "/opt/hypervault/engine"),
@@ -234,6 +246,15 @@ func Load() (*Config, error) {
 
 func (c *Config) SettingsPath() string {
 	return filepath.Join(c.DataDir, "settings.json")
+}
+
+// SharedDirAvailable returns true only when an optional host directory is mounted at SharedDir.
+func (c *Config) SharedDirAvailable() bool {
+	if strings.TrimSpace(c.SharedDir) == "" {
+		return false
+	}
+	fi, err := os.Stat(c.SharedDir)
+	return err == nil && fi.IsDir()
 }
 
 func (c *Config) GetSettings() Settings {

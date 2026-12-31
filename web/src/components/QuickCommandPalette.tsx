@@ -26,6 +26,7 @@ export function QuickCommandPalette({
   const commands: CommandItem[] = [
     { id: 'overview', label: '前往 概览', hint: '设备状态、速率与空间分布', action: () => onNavigate('overview') },
     { id: 'accounts', label: '前往 账号管理', hint: '小米账号绑定、端口与定向连接 IP', action: () => onNavigate('accounts') },
+    { id: 'drive', label: '前往 文件空间', hint: '与手机文件管理互通及可选 /share 共享卷', action: () => onNavigate('drive') },
     { id: 'backups', label: '前往 备份快照', hint: '浏览、校验、锁定与跨设备还原', action: () => onNavigate('backups') },
     { id: 'trash', label: '前往 回收站', hint: '恢复已删除快照或清空空间', action: () => onNavigate('trash') },
     { id: 'retention', label: '前往 自动清理', hint: '定时保留策略与预览', action: () => onNavigate('retention') },

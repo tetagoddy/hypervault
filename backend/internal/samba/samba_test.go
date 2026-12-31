@@ -121,3 +121,105 @@ func TestProxyMetering(t *testing.T) {
 	}
 	close(inst.stopCh)
 }
+
+func TestBuildSMBConfWithShared(t *testing.T) {
+	runBase := t.TempDir()
+	sharePath := filepath.Join(t.TempDir(), "acct")
+	sharedPath := filepath.Join(t.TempDir(), "shared")
+	if err := os.MkdirAll(sharedPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	confWith := BuildSMBConfWithShared(runBase, sharePath, sharedPath, "hv", 24460)
+	if !strings.Contains(confWith, "[Shared]") || !strings.Contains(confWith, "path = "+sharedPath) {
+		t.Fatalf("expected [Shared] section in conf:\n%s", confWith)
+	}
+	confWithout := BuildSMBConfWithOptions(runBase, sharePath, filepath.Join(t.TempDir(), "missing"), "hv", 24460, true)
+	if strings.Contains(confWithout, "[Shared]") {
+		t.Fatalf("did not expect [Shared] for missing dir:\n%s", confWithout)
+	}
+	if !strings.Contains(confWithout, "follow symlinks = yes") || !strings.Contains(confWithout, "wide links = no") {
+		t.Fatalf("expected safe symlink settings in conf:\n%s", confWithout)
+	}
+	if !strings.Contains(confWithout, "vfs objects = recycle") || !strings.Contains(confWithout, ".hypervault-trash/.smb-recycle") {
+		t.Fatalf("expected recycle VFS block in conf:\n%s", confWithout)
+	}
+}
+
+func TestProxyPauseResumeClosesActiveConns(t *testing.T) {
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubPort := proxyLn.Addr().(*net.TCPAddr).Port
+	inst := &Instance{
+		PublicPort: pubPort,
+		InnerPort:  echoLn.Addr().(*net.TCPAddr).Port,
+		listener:   proxyLn,
+		stopCh:     make(chan struct{}),
+	}
+	inst.running.Store(true)
+	go inst.acceptLoop(proxyLn)
+
+	conn, err := net.Dial("tcp", proxyLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("initial echo failed: %v", err)
+	}
+
+	inst.Pause()
+	if inst.IsRunning() {
+		t.Fatal("expected IsRunning()=false when paused")
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	one := make([]byte, 1)
+	if _, err := conn.Read(one); err == nil {
+		t.Fatal("expected active conn to be closed on Pause()")
+	}
+	if _, err := net.DialTimeout("tcp", proxyLn.Addr().String(), 200*time.Millisecond); err == nil {
+		t.Fatal("expected listener closed while paused")
+	}
+
+	if err := inst.Resume(); err != nil {
+		t.Fatalf("Resume failed: %v", err)
+	}
+	if !inst.IsRunning() {
+		t.Fatal("expected IsRunning()=true after Resume()")
+	}
+	conn2, err := net.DialTimeout("tcp", proxyLn.Addr().String(), 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("dial after Resume failed: %v", err)
+	}
+	defer conn2.Close()
+	if _, err := conn2.Write([]byte("pong")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(conn2, buf); err != nil || string(buf) != "pong" {
+		t.Fatalf("echo after Resume failed: %q err=%v", buf, err)
+	}
+	inst.Stop()
+}

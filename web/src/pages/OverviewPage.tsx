@@ -1,6 +1,7 @@
-import { AlertTriangle, ArrowRight, ChevronRight, HardDrive, Laptop, Lock, Smartphone } from 'lucide-react';
+import { Activity, AlertTriangle, ArrowRight, Copy, FolderOpen, HardDrive, Laptop, Lock, Smartphone, Trash2 } from 'lucide-react';
 import {
   AccountView,
+  copyToClipboard,
   formatBytes,
   formatExactTime,
   formatRate,
@@ -22,6 +23,7 @@ export function OverviewPage({
   rateHistory,
   onNavigate,
   onFilterBackupsByAccount,
+  onOpenDrive,
   onSelectSnapshot,
   onQuickCreateAndQR,
   notify,
@@ -32,11 +34,12 @@ export function OverviewPage({
   rateHistory: RateSample[];
   onNavigate: (p: Page) => void;
   onFilterBackupsByAccount: (accountId: string) => void;
+  onOpenDrive?: (accountId: string) => void;
   onSelectSnapshot: (s: Snapshot) => void;
   onQuickCreateAndQR: () => void;
   notify: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
-  const peers = accounts.flatMap((a) => a.peers.map((p) => ({ ...p, accountLabel: a.label })));
+  const peers = accounts.flatMap((a) => a.peers.map((p) => ({ ...p, accountId: a.id, accountLabel: a.label })));
   const recent = overview?.recentSnapshots && overview.recentSnapshots.length > 0 ? overview.recentSnapshots : snapshots.slice(0, 5);
   const diskTotal = overview?.diskTotalBytes || 0;
   const diskFree = overview?.diskFreeBytes || 0;
@@ -62,6 +65,9 @@ export function OverviewPage({
           </p>
         </div>
         <div className="row">
+          <button className="btn" onClick={() => onNavigate('drive')}>
+            <FolderOpen size={14} /> 文件空间
+          </button>
           <button className="btn" onClick={() => onNavigate('diagnostics')}>
             系统自检
           </button>
@@ -86,6 +92,29 @@ export function OverviewPage({
         </div>
       )}
 
+      {(overview?.stalledSnapshots || []).length > 0 && (
+        <div className="banner banner-warn">
+          <div className="row" style={{ gap: 8 }}>
+            <AlertTriangle size={16} />
+            <span>
+              检测到 <strong>{overview!.stalledSnapshots!.length}</strong> 个进行中备份超过{' '}
+              <strong className="num">{overview!.stalledSnapshots![0].ageMinutes}</strong> 分钟无写入流量（如{' '}
+              <span className="mono">{overview!.stalledSnapshots![0].name}</span>），可能是手机端互联服务卡死。
+            </span>
+          </div>
+          <button
+            className="btn btn-sm"
+            onClick={async () => {
+              const cmd = 'adb shell am force-stop com.milink.service';
+              const ok = await copyToClipboard(cmd);
+              notify(ok ? 'ok' : 'err', ok ? '已复制恢复命令' : '复制失败');
+            }}
+          >
+            <Copy size={12} /> 复制恢复命令
+          </button>
+        </div>
+      )}
+
       {overview && overview.activeRestores > 0 && (
         <div className="banner banner-accent">
           <span>
@@ -102,7 +131,9 @@ export function OverviewPage({
         <div className="card hv-card-clickable" onClick={() => onNavigate('accounts')} onKeyDown={onCardKey('accounts')} role="button" tabIndex={0}>
           <div className="stat-label">
             <span>在线手机</span>
-            <ChevronRight size={14} style={{ color: 'var(--muted)' }} />
+            <span className="kpi-icon" style={{ background: 'var(--ok-soft)', color: 'var(--ok)' }}>
+              <Smartphone size={15} />
+            </span>
           </div>
           <div className="stat-value">{overview?.onlinePeers ?? 0}</div>
           <div className="stat-sub">已绑定 {accounts.filter((a) => a.authenticated).length} / {accounts.length} 个账号</div>
@@ -111,7 +142,9 @@ export function OverviewPage({
         <div className="card hv-card-clickable" onClick={() => onNavigate('backups')} onKeyDown={onCardKey('backups')} role="button" tabIndex={0}>
           <div className="stat-label">
             <span>备份快照</span>
-            <ChevronRight size={14} style={{ color: 'var(--muted)' }} />
+            <span className="kpi-icon" style={{ background: 'var(--accent-soft)', color: 'var(--accent-text)' }}>
+              <HardDrive size={15} />
+            </span>
           </div>
           <div className="stat-value">{overview?.snapshotCount ?? 0}</div>
           <div className="stat-sub">点击浏览、校验与下载</div>
@@ -120,7 +153,9 @@ export function OverviewPage({
         <div className="card hv-card-clickable" onClick={() => onNavigate('trash')} onKeyDown={onCardKey('trash')} role="button" tabIndex={0}>
           <div className="stat-label">
             <span>回收站</span>
-            <ChevronRight size={14} style={{ color: 'var(--muted)' }} />
+            <span className="kpi-icon" style={{ background: 'var(--mi-orange-soft)', color: 'var(--mi-orange)' }}>
+              <Trash2 size={15} />
+            </span>
           </div>
           <div className="stat-value">{overview?.trashCount ?? 0}</div>
           <div className="stat-sub">暂存占用 {formatBytes(overview?.trashBytes ?? 0)}</div>
@@ -129,7 +164,9 @@ export function OverviewPage({
         <div className="card hv-card-clickable" onClick={() => onNavigate('diagnostics')} onKeyDown={onCardKey('diagnostics')} role="button" tabIndex={0}>
           <div className="stat-label">
             <span>当前传输</span>
-            <ChevronRight size={14} style={{ color: 'var(--muted)' }} />
+            <span className="kpi-icon" style={{ background: 'rgba(139, 92, 246, 0.13)', color: '#8b5cf6' }}>
+              <Activity size={15} />
+            </span>
           </div>
           <div className="stat-value">{formatRate(overview?.smbRxRate ?? 0)}</div>
           <div className="stat-sub num">下行还原 {formatRate(overview?.smbTxRate ?? 0)}</div>
@@ -223,12 +260,23 @@ export function OverviewPage({
                     </div>
                     <span className="mono stat-sub">{p.ip}</span>
                   </div>
-                  <div className="row-between stat-sub" style={{ marginTop: 4, fontSize: 12 }}>
+                  <div className="row-between stat-sub" style={{ marginTop: 6, fontSize: 12 }}>
                     <span>
                       ID <span className="mono">{p.deviceId}</span>
                       {p.osVersion ? ` · ${p.osVersion}` : ''}
                     </span>
-                    <span>{p.authenticated ? '已认证会话' : '待认证'}</span>
+                    <div className="row" style={{ gap: 8 }}>
+                      <span>{p.authenticated ? '已认证会话' : '待认证'}</span>
+                      {p.deviceType !== 21 && onOpenDrive && (
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          style={{ padding: '2px 8px', fontSize: 11.5 }}
+                          onClick={() => onOpenDrive(p.accountId)}
+                        >
+                          <FolderOpen size={11} /> 文件空间
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               ))}

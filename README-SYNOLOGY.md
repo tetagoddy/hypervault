@@ -5,19 +5,20 @@ HyperVault 为完全原创的 **MIT 协议洁净室自研项目**，理论上支
 ## 目录说明
 
 - `/volume1/docker/hypervault/data:/data` — 账号会话（AES-256-GCM 加密）、设备 DID/证书与系统配置
-- `/volume1/docker/hypervault/backups:/backups` — 按小米账号隔离的手机整机/相册备份与回收站
+- `/volume1/docker/hypervault/storage:/storage` — 统一平级存储目录（旧 `/backups` 挂载仍自动兼容）；顶层直接存放 `文档/`、`照片/`、`视频/`、`传输/` 与明文可见的 `backups/AllBackup/`、`backups/AppBackup/`，可在 Web「小米账号」弹窗中可视化选择与切换数据目录。系统通过内部白名单软链 `.AllBackup` / `.AppBackup` 桥接小米整机备份协议，并自动启用 Samba `vfs_recycle` 将手机与网页删除统一纳入「回收站」
+- `/share`（可选挂载）— 将宿主机其他共享目录挂载至容器 `/share` 后，自动暴露为 `[Shared]` SMB 共享与 Web「文件空间」根目录
 - 容器内 `/run/hypervault` — 私有 `smbd` 运行态（`lock/msg.sock`、`private`、`smbpasswd`），**彻底免疫群晖、TrueNAS 等共享文件夹继承式 Windows ACL 报错**，无需对共享目录执行 `synoacltool -del`。
 
 ## 快速拉取与启动
 
-1. 使用 GHCR 多架构镜像启动（推荐）：
+1. 使用 Docker Hub 或 GHCR 多架构镜像启动（推荐）：
    ```bash
    cd /volume1/docker/hypervault
    # 若从仓库直接下载 docker-compose.yml，请把 PUID/PGID 改为 1026/100（或按 `id` 输出填写），并将卷路径改为群晖实际目录
    sudo docker compose pull
    sudo docker compose up -d
    ```
-   > 离线环境备选：也可先下载离线包后执行 `sudo docker load -i hypervault-0.3.21-amd64.tar`，再把 `docker-compose.yml` 中的 `image:` 指向 `hypervault:0.3.21`。
+   > 离线环境备选：也可先下载离线包后执行 `sudo docker load -i hypervault-0.4.0-amd64.tar`，再把 `docker-compose.yml` 中的 `image:` 指向 `hypervault:0.4.0`。
 2. 检查健康状态：
    ```bash
    curl -s http://127.0.0.1:8868/api/v1/health

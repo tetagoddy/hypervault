@@ -53,6 +53,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && echo "user_allow_other" > /etc/fuse.conf \
     && mkdir -p /opt/hypervault/engine /run/hypervault/samba /data /backups
 
+RUN apt-get update && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+      samba-vfs-modules \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY --from=go-builder /out/hypervault /usr/local/bin/hypervault
 COPY engine/hypervault_engine /opt/hypervault/engine/hypervault_engine
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh

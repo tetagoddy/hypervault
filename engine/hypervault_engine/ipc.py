@@ -55,6 +55,9 @@ class EngineController:
         self.host_ip: str = args.get("host_ip") or detect_lan_ip()
         self.display_name: str = args.get("display_name", "HyperVault NAS")
         self.directed_targets: List[str] = list(args.get("directed_targets", []))
+        self.extra_shares: List[str] = [
+            str(s).strip() for s in args.get("extra_shares", []) if str(s).strip()
+        ]
         self.smb_user: str = args.get("smb_user", "hypervault")
         self.smb_password: str = args.get("smb_password", "")
         self.smb_port: int = int(args.get("smb_port", 1446))
@@ -83,6 +86,7 @@ class EngineController:
             smb_user=self.smb_user,
             smb_password=self.smb_password,
             smb_port=self.smb_port,
+            extra_shares=self.extra_shares,
         )
         self._mdns: Optional[MdnsAdvertiser] = None
         self._udp: Optional[HyperVaultUdpServer] = None

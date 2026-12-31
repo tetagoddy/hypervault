@@ -4,7 +4,7 @@ name: hypervault-macvlan
 # Adjust parent interface (e.g. eth0 / ovs_eth0), subnet, gateway, and ipv4_address.
 services:
   hypervault:
-    image: ghcr.io/tetagoddy/hypervault:latest
+    image: tetagoddy/hypervault:latest
     container_name: hypervault
     restart: unless-stopped
     stop_grace_period: 30s
@@ -22,12 +22,16 @@ services:
       SMB_INNER_BASE: "24460"
       HOST_IP: "192.168.1.240"
       DISPLAY_NAME: "HyperVault NAS"
+      # Optional: expose an extra mounted host folder as [Shared] SMB share & Web Drive root
+      # SHARED_DIR: "/share"
       WEB_ALLOW: "127.0.0.1/32 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ::1/128"
       TZ: Asia/Shanghai
     volumes:
-      # On Synology DSM, e.g. /volume1/docker/hypervault/data:/data and /volume1/docker/hypervault/backups:/backups
+      # Preferred unified flat layout: mount ./storage:/storage (legacy ./backups:/backups remains auto-detected)
       - ./data:/data
-      - ./backups:/backups
+      - ./storage:/storage
+      # Optional extra host folder shared via Web Drive and phone File Manager ([Shared])
+      # - /path/to/host/share:/share
     networks:
       hv_macvlan:
         ipv4_address: 192.168.1.240

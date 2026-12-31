@@ -18,7 +18,7 @@ def _make_service():
         server_did_short="AABBCCDD",
         smb_info_provider=lambda: SambaUserInfo("hv", "secretpw", 1446),
         path_info_provider=lambda peer: [
-            PathInfo(0, "XiaomiStorage", "/XiaomiStorage/backups/.devices/Phone--1234", 1000, 500)
+            PathInfo(0, "XiaomiStorage", "/XiaomiStorage/backups/devices/Phone--1234", 1000, 500)
         ],
         exists_provider=lambda peer, path: path.endswith("ok.bak"),
         remove_provider=lambda peer, path: 0,
@@ -64,6 +64,17 @@ def test_rpc_init_get_path_info_md5_and_fallbacks():
         assert r1["params"][1] == 0
         assert r1["params"][2]["mPort"] == 1446
         assert r1["params"][2]["mSambaRoot"] == "XiaomiStorage"
+
+        path_req = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "distributedfile.getPathInfo",
+                "params": ["54efc73974a2"],
+            }
+        ).encode("utf-8")
+        pr = json.loads(svc.handle_json(path_req)[0])
+        assert pr["result"][0]["mShowPathInfo"] is False
 
         # getFileMd5Async must return -32601 to trigger sync fallback
         async_req = json.dumps(

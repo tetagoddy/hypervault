@@ -14,6 +14,7 @@ const EVENT_LABELS: Record<string, string> = {
   qr_cancelled: '已取消扫码',
   qr_failed: '扫码登录未完成',
   mdns_started: 'mDNS 局域网广播已启动',
+  mdns_goodbye_sent: '已发送 mDNS 下线告别包',
   mdns_query_replied: '已响应手机的 mDNS 发现查询',
   listener_started: 'KCP 控制端口已监听',
   peer_started: '发现手机建立 UDP 会话',
@@ -27,9 +28,14 @@ const EVENT_LABELS: Record<string, string> = {
   cached_key_fallback_fresh: '重连触发全新双向认证',
   networking_sync_replied: '已交换设备互联信息',
   dfs_data_endpoint_ready: 'DFS 数据通道端口就绪',
+  dfs_channel_rx: '收到 DFS 通道请求',
   rpc_init: '智能存储服务初始化成功',
   rpc_path: '已下发备份目录与磁盘容量',
+  rpc_metadata: '已完成目录清理（已移入回收站）',
+  rpc_metadata_refused: '已拦截受保护目录清理请求',
   rpc_checksum: '已完成文件 MD5 校验响应',
+  protocol_settings_updated: '传输保护参数已实时更新',
+  storage_reloaded: '存储凭据已热重载',
   cloud_device_deleted: '已从小米云端移除设备',
 };
 

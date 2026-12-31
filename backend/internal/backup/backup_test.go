@@ -8,13 +8,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
 func TestParseDescriptorAndNativeChunkVerify(t *testing.T) {
 	root := t.TempDir()
-	snap := filepath.Join(root, "backups/.devices/Xiaomi 17 Pro Max--54efc73974a2/.AllBackup/20261230_100000")
+	snap := filepath.Join(root, "backups/devices/Xiaomi 17 Pro Max--54efc73974a2/.AllBackup/20261230_100000")
 	if err := os.MkdirAll(snap, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -124,18 +123,82 @@ func TestMetaStorePersistenceAndApply(t *testing.T) {
 	}
 }
 
-func TestScanAccountEmptyAlbumHasNonZeroModTime(t *testing.T) {
+func TestScanAccountIgnoresUserDriveFoldersInDeviceDir(t *testing.T) {
 	acctDir := t.TempDir()
-	albumDir := filepath.Join(acctDir, "backups", ".devices", "Xiaomi--aabbccddeeff", "Camera")
-	if err := os.MkdirAll(albumDir, 0o755); err != nil {
+	devDir := filepath.Join(acctDir, "backups", "devices", "Xiaomi--aabbccddeeff")
+	if err := os.MkdirAll(filepath.Join(devDir, "test"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	snaps := ScanAccount("acct-1", acctDir)
-	if len(snaps) != 1 {
-		t.Fatalf("expected 1 album snapshot, got %d", len(snaps))
+	if err := os.MkdirAll(filepath.Join(devDir, "文档"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if strings.HasPrefix(snaps[0].ModTime, "0001-") {
-		t.Fatalf("expected non-zero ModTime for empty album dir, got %s", snaps[0].ModTime)
+	realSnap := filepath.Join(devDir, ".AllBackup", "20261231_100000")
+	if err := os.MkdirAll(realSnap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(realSnap, "descript.xml"), []byte("<MIUI-backup/>"), 0o644)
+	_ = os.WriteFile(filepath.Join(realSnap, "end"), nil, 0o644)
+
+	snaps := ScanAccount("acct-1", acctDir)
+	if len(snaps) != 1 || snaps[0].Kind != "full" || snaps[0].Name != "20261231_100000" {
+		t.Fatalf("expected only .AllBackup snapshot, got %+v", snaps)
+	}
+	if snaps[0].RelPath != "backups/devices/Xiaomi--aabbccddeeff/.AllBackup/20261231_100000" {
+		t.Fatalf("unexpected RelPath: %q", snaps[0].RelPath)
+	}
+}
+
+func TestScanAccountLegacyDotDevicesFallback(t *testing.T) {
+	acctDir := t.TempDir()
+	legacySnap := filepath.Join(acctDir, "backups", ".devices", "Xiaomi--aabbccddeeff", ".AllBackup", "20261230_090000")
+	if err := os.MkdirAll(legacySnap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(legacySnap, "descript.xml"), []byte("<MIUI-backup/>"), 0o644)
+	_ = os.WriteFile(filepath.Join(legacySnap, "end"), nil, 0o644)
+
+	if got := DevicesSubdir(acctDir); got != ".devices" {
+		t.Fatalf("DevicesSubdir=%q want .devices", got)
+	}
+	snaps := ScanAccount("acct-1", acctDir)
+	if len(snaps) != 1 || snaps[0].Name != "20261230_090000" {
+		t.Fatalf("expected legacy snapshot scanned, got %+v", snaps)
+	}
+	if snaps[0].RelPath != "backups/.devices/Xiaomi--aabbccddeeff/.AllBackup/20261230_090000" {
+		t.Fatalf("unexpected legacy RelPath: %q", snaps[0].RelPath)
+	}
+}
+
+func TestResolveConfinedSymlinkParentsAndListDirCanonical(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	_ = os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("no"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "ok.txt"), []byte("yes"), 0o644)
+
+	if err := os.Symlink(outside, filepath.Join(root, "link_out")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "missing"), filepath.Join(root, "dangling")); err != nil {
+		t.Fatalf("symlink dangling: %v", err)
+	}
+
+	for _, bad := range []string{"link_out", "link_out/secret.txt", "link_out/new.txt", "dangling", "dangling/new.txt"} {
+		if _, err := ResolveConfined(root, bad); err == nil {
+			t.Fatalf("expected ResolveConfined to reject %q", bad)
+		}
+	}
+	if got, err := ResolveConfined(root, "newdir/a.txt"); err != nil || got != filepath.Join(root, "newdir", "a.txt") {
+		t.Fatalf("expected normal non-existent path allowed, got %q err=%v", got, err)
+	}
+
+	entries, err := ListDir(root, "..")
+	if err != nil {
+		t.Fatalf("ListDir(..): %v", err)
+	}
+	for _, e := range entries {
+		if len(e.RelPath) >= 3 && e.RelPath[:3] == "../" {
+			t.Fatalf("ListDir(..) returned non-canonical relPath %q", e.RelPath)
+		}
 	}
 }
 
@@ -267,5 +330,85 @@ func TestParseDescriptorAndVerifyHyperOS4Schema(t *testing.T) {
 	}
 	if len(failed) != 1 || failed[0].FileName != "XHS(com.xingin.xhs).split" || failed[0].Error != "split APK (.split) missing (app data .bak intact)" {
 		t.Fatalf("unexpected failed items: %+v", failed)
+	}
+}
+
+func TestCollectAppFilesAndStreamMergedFile(t *testing.T) {
+	snap := t.TempDir()
+	_ = os.WriteFile(filepath.Join(snap, "微信(com.tencent.mm).bak.000"), []byte("AAA-"), 0o644)
+	_ = os.WriteFile(filepath.Join(snap, "微信(com.tencent.mm).bak.001"), []byte("BBB"), 0o644)
+	_ = os.WriteFile(filepath.Join(snap, "backup_wechat.zip.000"), []byte("MEDIA"), 0o644)
+	_ = os.WriteFile(filepath.Join(snap, "微信(com.tencent.mm).split"), []byte("SPLIT"), 0o644)
+
+	files, hasChunks, err := CollectAppFiles(snap, DescriptorItem{
+		Name:        "微信",
+		PackageName: "com.tencent.mm",
+		FileName:    "微信(com.tencent.mm).bak",
+		SplitFile:   "微信(com.tencent.mm).split",
+	})
+	if err != nil {
+		t.Fatalf("CollectAppFiles: %v", err)
+	}
+	if !hasChunks || len(files) != 4 {
+		t.Fatalf("expected 4 chunked+media+split files, got hasChunks=%v files=%v", hasChunks, files)
+	}
+
+	rec := httptest.NewRecorder()
+	if err := StreamMergedFile(rec, snap, "微信(com.tencent.mm).bak", true); err != nil {
+		t.Fatalf("StreamMergedFile: %v", err)
+	}
+	if got := rec.Body.String(); got != "AAA-BBB" {
+		t.Fatalf("merged body=%q want %q", got, "AAA-BBB")
+	}
+	if got := rec.Header().Get("Content-Length"); got != "7" {
+		t.Fatalf("Content-Length=%q want 7", got)
+	}
+	if got := rec.Header().Get("X-HyperVault-Chunks"); got != "2" {
+		t.Fatalf("X-HyperVault-Chunks=%q want 2", got)
+	}
+
+	headRec := httptest.NewRecorder()
+	if err := StreamMergedFile(headRec, snap, "微信(com.tencent.mm).bak", false); err != nil {
+		t.Fatalf("StreamMergedFile HEAD: %v", err)
+	}
+	if headRec.Body.Len() != 0 || headRec.Header().Get("Content-Length") != "7" {
+		t.Fatalf("unexpected HEAD result: len=%d cl=%s", headRec.Body.Len(), headRec.Header().Get("Content-Length"))
+	}
+
+	zipRec := httptest.NewRecorder()
+	if err := StreamFilesZIP(zipRec, files, "微信.zip"); err != nil {
+		t.Fatalf("StreamFilesZIP: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipRec.Body.Bytes()), int64(zipRec.Body.Len()))
+	if err != nil || len(zr.File) != 4 {
+		t.Fatalf("unexpected exported zip: err=%v count=%d", err, len(zr.File))
+	}
+
+	// Missing middle chunk must fail
+	_ = os.WriteFile(filepath.Join(snap, "gap.bak.000"), []byte("x"), 0o644)
+	_ = os.WriteFile(filepath.Join(snap, "gap.bak.002"), []byte("z"), 0o644)
+	if err := StreamMergedFile(httptest.NewRecorder(), snap, "gap.bak", true); err == nil {
+		t.Fatal("expected gap error")
+	}
+}
+
+func TestFlatLayoutEnsureAndScanDeduplication(t *testing.T) {
+	acctDir := t.TempDir()
+	if err := EnsureFlatLayout(acctDir); err != nil {
+		t.Fatalf("EnsureFlatLayout: %v", err)
+	}
+	snap := filepath.Join(acctDir, "backups", "AllBackup", "20261231_150000")
+	_ = os.MkdirAll(snap, 0o755)
+	_ = os.WriteFile(filepath.Join(snap, "descript.xml"), []byte(`<MIUI-backup><deviceName>Test Phone</deviceName></MIUI-backup>`), 0o644)
+	_ = os.WriteFile(filepath.Join(snap, "end"), nil, 0o644)
+	// Regular folder at root must NOT pollute snapshot scan
+	_ = os.MkdirAll(filepath.Join(acctDir, "文档"), 0o755)
+
+	snaps := ScanAccount("acct-flat", acctDir)
+	if len(snaps) != 1 {
+		t.Fatalf("expected exactly 1 deduplicated snapshot, got %+v", snaps)
+	}
+	if snaps[0].RelPath != "backups/AllBackup/20261231_150000" || snaps[0].DeviceName != "Test Phone" || snaps[0].Status != "complete" {
+		t.Fatalf("unexpected flat snapshot: %+v", snaps[0])
 	}
 }

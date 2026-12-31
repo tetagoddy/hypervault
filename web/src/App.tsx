@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Clock,
+  FolderOpen,
   HardDrive,
   LayoutDashboard,
   LogOut,
   Menu,
   Moon,
   RefreshCw,
+  Search,
   Settings as SettingsIcon,
   Sun,
   Trash2,
@@ -28,10 +30,11 @@ import {
 import logoSvg from './assets/logo.svg';
 import { QuickCommandPalette } from './components/QuickCommandPalette';
 import { RateSample } from './components/Sparkline';
-import { ToastMessage, ToastStack } from './components/Toast';
+import { ToastAction, ToastMessage, ToastStack } from './components/Toast';
 import { AccountsPage } from './pages/AccountsPage';
 import { BackupsPage } from './pages/BackupsPage';
 import { DiagnosticsPage } from './pages/DiagnosticsPage';
+import { DrivePage } from './pages/DrivePage';
 import { LoginPage } from './pages/LoginPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { RetentionPage } from './pages/RetentionPage';
@@ -41,6 +44,7 @@ import { TrashPage } from './pages/TrashPage';
 const PAGE_TITLES: Record<Page, string> = {
   overview: '概览',
   accounts: '小米账号',
+  drive: '文件空间',
   backups: '备份快照',
   trash: '回收站',
   retention: '自动清理',
@@ -82,17 +86,18 @@ export function App() {
   const [rateHistory, setRateHistory] = useState<RateSample[]>([]);
   const [selectedSnapshot, setSelectedSnapshot] = useState<Snapshot | null>(null);
   const [backupAcctFilter, setBackupAcctFilter] = useState('');
+  const [driveAccountId, setDriveAccountId] = useState('');
   const [autoQRId, setAutoQRId] = useState<string | null>(null);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastSeq = useRef(1);
 
-  const notify = useCallback((kind: 'ok' | 'err' | 'info', text: string) => {
+  const notify = useCallback((kind: 'ok' | 'err' | 'info', text: string, action?: ToastAction) => {
     const id = toastSeq.current++;
-    setToasts((prev) => [...prev.slice(-2), { id, kind, text }]);
+    setToasts((prev) => [...prev.slice(-2), { id, kind, text, action }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3400);
+    }, action ? 5800 : 3400);
   }, []);
 
   useEffect(() => {
@@ -173,6 +178,9 @@ export function App() {
     if (p !== 'backups') {
       setBackupAcctFilter('');
     }
+    if (p !== 'drive') {
+      setDriveAccountId('');
+    }
     setPage(p);
     setMobileMenuOpen(false);
   };
@@ -233,7 +241,7 @@ export function App() {
           <img src={logoSvg} alt="HyperVault" className="brand-logo" />
           <div style={{ minWidth: 0 }}>
             <div className="brand-name">HyperVault</div>
-            <div className="brand-sub">v{overview?.version || '0.3.7'}</div>
+            <div className="brand-sub">v{overview?.version || '0.4.0'}</div>
           </div>
           <button
             className="btn btn-ghost btn-icon mobile-menu-btn"
@@ -252,6 +260,9 @@ export function App() {
           <button className={`nav-btn ${page === 'accounts' ? 'active' : ''}`} onClick={() => navigate('accounts')}>
             <Users size={16} /> 小米账号
             {accounts.length > 0 && <span className="nav-badge">{accounts.length}</span>}
+          </button>
+          <button className={`nav-btn ${page === 'drive' ? 'active' : ''}`} onClick={() => navigate('drive')}>
+            <FolderOpen size={16} /> 文件空间
           </button>
           <button className={`nav-btn ${page === 'backups' ? 'active' : ''}`} onClick={() => navigate('backups')}>
             <HardDrive size={16} /> 备份快照
@@ -298,7 +309,16 @@ export function App() {
             <button className="btn btn-ghost btn-icon mobile-menu-btn" onClick={() => setMobileMenuOpen(true)} aria-label="打开菜单">
               <Menu size={17} />
             </button>
-            <span className="topbar-crumb">{PAGE_TITLES[page]}</span>
+            <button
+              className="topbar-search-btn"
+              onClick={() => setPaletteOpen(true)}
+              title="快速跳转或搜索（Ctrl + K）"
+              aria-label="打开快捷指令"
+            >
+              <Search size={13} />
+              <span>跳转 · {PAGE_TITLES[page]}</span>
+              <kbd className="kbd-chip">Ctrl K</kbd>
+            </button>
           </div>
 
           <div className="topbar-right">
@@ -358,6 +378,11 @@ export function App() {
                 setPage('backups');
                 setMobileMenuOpen(false);
               }}
+              onOpenDrive={(aid) => {
+                setDriveAccountId(aid);
+                setPage('drive');
+                setMobileMenuOpen(false);
+              }}
               onSelectSnapshot={(s) => {
                 setSelectedSnapshot(s);
                 navigate('backups');
@@ -377,10 +402,16 @@ export function App() {
                 setPage('backups');
                 setMobileMenuOpen(false);
               }}
+              onOpenDrive={(aid) => {
+                setDriveAccountId(aid);
+                setPage('drive');
+                setMobileMenuOpen(false);
+              }}
               onRefresh={refreshCore}
               notify={notify}
             />
           )}
+          {page === 'drive' && <DrivePage initialAccountId={driveAccountId} onRefreshCore={refreshCore} onNavigate={navigate} notify={notify} />}
           {page === 'backups' && (
             <BackupsPage
               accounts={accounts}

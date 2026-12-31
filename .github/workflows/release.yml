@@ -57,3 +57,13 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Sync Docker Hub overview
+        if: steps.cfg.outputs.dockerhub == 'true'
+        continue-on-error: true
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ vars.DOCKERHUB_IMAGE }}
+          short-description: "Enables Xiaomi HyperOS Smart Storage remote backup on any NAS (MIT, multi-arch amd64/arm64)."
+          readme-filepath: ./README.md

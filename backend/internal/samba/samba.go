@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -29,6 +30,7 @@ type Instance struct {
 	AccountID  string
 	RunBase    string // container-internal /run/hypervault/samba/<account_id>
 	SharePath  string // <BACKUP_DIR>/<account_dir>
+	SharedPath string // optional host /share mount
 	User       string
 	Password   string
 	UID        int
@@ -40,10 +42,14 @@ type Instance struct {
 	activeConns    atomic.Int64
 	lastActiveUnix atomic.Int64
 	running        atomic.Bool
+	paused         atomic.Bool
 
 	peerMu          sync.Mutex
 	activePeerConns map[string]int
 	peerLastActive  map[string]int64
+
+	connsMu        sync.Mutex
+	activeConnsMap map[net.Conn]struct{}
 
 	mu       sync.Mutex
 	cmd      *exec.Cmd
@@ -87,7 +93,37 @@ func FormatSMBPasswdLine(user string, uid int, password string, now time.Time) s
 
 // BuildSMBConf renders an ACL-immune private smb.conf with all runtime dirs under runBase.
 func BuildSMBConf(runBase, sharePath, user string, innerPort int) string {
-	return fmt.Sprintf(`[global]
+	return BuildSMBConfWithShared(runBase, sharePath, "", user, innerPort)
+}
+
+// hasRecycleVFS returns true when Samba's recycle VFS module is installed on the host/container.
+func hasRecycleVFS() bool {
+	if fi, err := os.Stat("/usr/lib/samba/vfs/recycle.so"); err == nil && !fi.IsDir() {
+		return true
+	}
+	matches, err := filepath.Glob("/usr/lib/*/samba/vfs/recycle.so")
+	return err == nil && len(matches) > 0
+}
+
+// BuildSMBConfWithShared renders smb.conf and appends [Shared] when sharedPath points to an existing directory.
+func BuildSMBConfWithShared(runBase, sharePath, sharedPath, user string, innerPort int) string {
+	return BuildSMBConfWithOptions(runBase, sharePath, sharedPath, user, innerPort, hasRecycleVFS())
+}
+
+// BuildSMBConfWithOptions renders smb.conf with explicit control over native Samba vfs_recycle.
+func BuildSMBConfWithOptions(runBase, sharePath, sharedPath, user string, innerPort int, enableRecycle bool) string {
+	recycleBlock := ""
+	if enableRecycle {
+		recycleBlock = `vfs objects = recycle
+recycle:repository = .hypervault-trash/.smb-recycle
+recycle:keeptree = yes
+recycle:versions = yes
+recycle:touch = yes
+recycle:exclude = *.tmp|.descript_tmp.xml|restoring
+recycle:exclude_dir = .AllBackup|.AppBackup|.restore|.hypervault-trash|backups
+`
+	}
+	conf := fmt.Sprintf(`[global]
 server role = standalone server
 workgroup = WORKGROUP
 netbios name = HYPERVAULT
@@ -103,7 +139,7 @@ interfaces = 127.0.0.1
 bind interfaces only = yes
 disable netbios = yes
 unix extensions = no
-follow symlinks = no
+follow symlinks = yes
 wide links = no
 dns proxy = no
 load printers = no
@@ -130,11 +166,33 @@ force user = %s
 create mask = 0660
 directory mask = 0770
 veto files = /.hypervault-managed/.hypervault-trash/
-`,
+%s`,
 		user, innerPort,
 		runBase, runBase, runBase, runBase, runBase, runBase, runBase, runBase,
-		ShareName, sharePath, user, user,
+		ShareName, sharePath, user, user, recycleBlock,
 	)
+	if strings.TrimSpace(sharedPath) != "" {
+		if fi, err := os.Stat(sharedPath); err == nil && fi.IsDir() {
+			conf += fmt.Sprintf(`
+[Shared]
+path = %s
+read only = no
+browseable = yes
+guest ok = no
+valid users = %s
+force user = %s
+create mask = 0660
+directory mask = 0770
+`, sharedPath, user, user)
+		}
+	}
+	return conf
+}
+
+func (in *Instance) SetSharedPath(p string) {
+	in.mu.Lock()
+	in.SharedPath = strings.TrimSpace(p)
+	in.mu.Unlock()
 }
 
 func NewInstance(accountID, runRoot, sharePath, user string, publicPort, innerPort int, onLog func(level, msg string, data map[string]any)) (*Instance, error) {
@@ -208,29 +266,103 @@ func (in *Instance) PrepareLayout() error {
 	}
 
 	confPath := filepath.Join(in.RunBase, "smb.conf")
-	conf := BuildSMBConf(in.RunBase, in.SharePath, in.User, in.InnerPort)
+	in.mu.Lock()
+	sharedPath := in.SharedPath
+	in.mu.Unlock()
+	conf := BuildSMBConfWithShared(in.RunBase, in.SharePath, sharedPath, in.User, in.InnerPort)
 	return os.WriteFile(confPath, []byte(conf), 0o600)
 }
 
 func (in *Instance) Start() error {
+	return in.StartWithPaused(false)
+}
+
+func (in *Instance) StartWithPaused(paused bool) error {
 	if err := in.PrepareLayout(); err != nil {
 		return err
 	}
-	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", in.PublicPort))
-	if err != nil {
-		return fmt.Errorf("smb proxy listen :%d: %w", in.PublicPort, err)
+	in.paused.Store(paused)
+	if !paused {
+		ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", in.PublicPort))
+		if err != nil {
+			return fmt.Errorf("smb proxy listen :%d: %w", in.PublicPort, err)
+		}
+		in.mu.Lock()
+		in.listener = ln
+		in.mu.Unlock()
+		go in.acceptLoop(ln)
 	}
-	in.mu.Lock()
-	in.listener = ln
-	in.mu.Unlock()
-
-	go in.acceptLoop(ln)
 	go in.superviseSMBD()
 	in.log("info", "Isolated SMB runtime started", map[string]any{
 		"publicPort": in.PublicPort,
 		"innerPort":  in.InnerPort,
 		"runDir":     in.RunBase,
+		"paused":     paused,
 	})
+	return nil
+}
+
+func (in *Instance) trackConn(c net.Conn) {
+	in.connsMu.Lock()
+	if in.activeConnsMap == nil {
+		in.activeConnsMap = make(map[net.Conn]struct{})
+	}
+	in.activeConnsMap[c] = struct{}{}
+	in.connsMu.Unlock()
+}
+
+func (in *Instance) untrackConn(c net.Conn) {
+	in.connsMu.Lock()
+	delete(in.activeConnsMap, c)
+	in.connsMu.Unlock()
+}
+
+func (in *Instance) closeAllConns() {
+	in.connsMu.Lock()
+	conns := make([]net.Conn, 0, len(in.activeConnsMap))
+	for c := range in.activeConnsMap {
+		conns = append(conns, c)
+	}
+	in.activeConnsMap = nil
+	in.connsMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (in *Instance) Pause() {
+	in.mu.Lock()
+	in.paused.Store(true)
+	ln := in.listener
+	in.listener = nil
+	in.mu.Unlock()
+	if ln != nil {
+		_ = ln.Close()
+	}
+	in.closeAllConns()
+	in.log("info", "SMB proxy paused", map[string]any{"publicPort": in.PublicPort})
+}
+
+func (in *Instance) Resume() error {
+	in.mu.Lock()
+	if in.stopped {
+		in.mu.Unlock()
+		return errors.New("smb instance stopped")
+	}
+	if !in.paused.Load() && in.listener != nil {
+		in.mu.Unlock()
+		return nil
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", in.PublicPort))
+	if err != nil {
+		in.mu.Unlock()
+		return fmt.Errorf("smb proxy resume listen :%d: %w", in.PublicPort, err)
+	}
+	in.listener = ln
+	in.paused.Store(false)
+	in.mu.Unlock()
+	go in.acceptLoop(ln)
+	in.log("info", "SMB proxy resumed", map[string]any{"publicPort": in.PublicPort})
 	return nil
 }
 
@@ -297,6 +429,9 @@ func (in *Instance) acceptLoop(ln net.Listener) {
 	for {
 		client, err := ln.Accept()
 		if err != nil {
+			if in.paused.Load() || errors.Is(err, net.ErrClosed) {
+				return
+			}
 			select {
 			case <-in.stopCh:
 				return
@@ -304,17 +439,32 @@ func (in *Instance) acceptLoop(ln net.Listener) {
 				continue
 			}
 		}
+		if in.paused.Load() {
+			_ = client.Close()
+			return
+		}
 		go in.proxyConn(client)
 	}
 }
 
 func (in *Instance) proxyConn(client net.Conn) {
-	defer client.Close()
+	in.trackConn(client)
+	defer func() {
+		in.untrackConn(client)
+		_ = client.Close()
+	}()
 	backend, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", in.InnerPort), 5*time.Second)
 	if err != nil {
 		return
 	}
-	defer backend.Close()
+	in.trackConn(backend)
+	defer func() {
+		in.untrackConn(backend)
+		_ = backend.Close()
+	}()
+	if in.paused.Load() {
+		return
+	}
 
 	var remoteIP string
 	if addr := client.RemoteAddr(); addr != nil {
@@ -448,11 +598,12 @@ func (in *Instance) Bytes() (rx uint64, tx uint64) {
 }
 
 func (in *Instance) IsRunning() bool {
-	return in.running.Load()
+	return in.running.Load() && !in.paused.Load()
 }
 
 func (in *Instance) Stop() {
 	in.running.Store(false)
+	in.paused.Store(true)
 	in.mu.Lock()
 	if in.stopped {
 		in.mu.Unlock()
@@ -461,12 +612,14 @@ func (in *Instance) Stop() {
 	in.stopped = true
 	close(in.stopCh)
 	ln := in.listener
+	in.listener = nil
 	cmd := in.cmd
 	in.mu.Unlock()
 
 	if ln != nil {
 		_ = ln.Close()
 	}
+	in.closeAllConns()
 	if cmd != nil && cmd.Process != nil {
 		pid := cmd.Process.Pid
 		_ = syscall.Kill(-pid, syscall.SIGTERM)

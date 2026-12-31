@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tetagoddy/hypervault/internal/backup"
 	"github.com/tetagoddy/hypervault/internal/config"
 	"github.com/tetagoddy/hypervault/internal/diag"
 	"github.com/tetagoddy/hypervault/internal/samba"
@@ -103,6 +105,7 @@ type runtime struct {
 	stopCh        chan struct{}
 	stopOnce      sync.Once
 	cloudDelCh    chan struct{}
+	shutdownAckCh chan struct{}
 }
 
 // Manager concurrently supervises multiple Xiaomi accounts, each with isolated
@@ -182,6 +185,68 @@ func randomID() string {
 	return hex.EncodeToString(b)
 }
 
+var ErrInvalidInput = errors.New("invalid account input")
+var safeStorageDirRe = regexp.MustCompile(`^[A-Za-z0-9_\p{Han} -]+$`)
+
+// SanitizeStorageDirName validates an optional custom storage directory relative to STORAGE_DIR.
+// Supports "" (auto), "." (root directly), or nested relative paths like "Family/Phone".
+func SanitizeStorageDirName(raw string) (string, error) {
+	name := strings.TrimSpace(strings.ReplaceAll(raw, `\`, "/"))
+	if name == "" {
+		return "", nil
+	}
+	if name == "." || name == "/" {
+		return ".", nil
+	}
+	name = strings.Trim(name, "/")
+	if name == "" {
+		return ".", nil
+	}
+	if len([]rune(name)) > 128 {
+		return "", fmt.Errorf("%w: 存储目录路径不能超过 128 个字符", ErrInvalidInput)
+	}
+	parts := strings.Split(name, "/")
+	if len(parts) > 4 {
+		return "", fmt.Errorf("%w: 目录层级最多支持 4 级", ErrInvalidInput)
+	}
+	cleanedParts := make([]string, 0, len(parts))
+	for i, seg := range parts {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") ||
+			strings.ContainsAny(seg, `:`+"\x00") || !safeStorageDirRe.MatchString(seg) {
+			return "", fmt.Errorf("%w: 目录名仅支持中英文、数字、下划线、短横线和空格，且不能以点开头", ErrInvalidInput)
+		}
+		seg = strings.Trim(seg, " -_")
+		if seg == "" {
+			return "", fmt.Errorf("%w: 目录名不能为空", ErrInvalidInput)
+		}
+		if len([]rune(seg)) > 64 {
+			return "", fmt.Errorf("%w: 单级目录名不能超过 64 个字符", ErrInvalidInput)
+		}
+		if i == 0 && strings.EqualFold(seg, "backups") {
+			return "", fmt.Errorf("%w: backups 为系统备份保留目录，请选择其他目录名或直接使用根目录", ErrInvalidInput)
+		}
+		cleanedParts = append(cleanedParts, seg)
+	}
+	return strings.Join(cleanedParts, "/"), nil
+}
+
+func storageDirsConflict(a, b string) bool {
+	na := strings.ToLower(strings.Trim(strings.ReplaceAll(a, `\`, "/"), "/"))
+	nb := strings.ToLower(strings.Trim(strings.ReplaceAll(b, `\`, "/"), "/"))
+	if na == "." || nb == "." || na == "" || nb == "" {
+		return true
+	}
+	return na == nb || strings.HasPrefix(na, nb+"/") || strings.HasPrefix(nb, na+"/")
+}
+
+func (m *Manager) accountRootPath(storageDirName string) string {
+	if storageDirName == "." || storageDirName == "" {
+		return filepath.Clean(m.cfg.BackupDir)
+	}
+	return filepath.Join(m.cfg.BackupDir, filepath.FromSlash(storageDirName))
+}
+
 func (m *Manager) AccountBackupDir(accountID string) (string, error) {
 	m.mu.RLock()
 	rt, ok := m.runtimes[accountID]
@@ -190,9 +255,21 @@ func (m *Manager) AccountBackupDir(accountID string) (string, error) {
 		return "", errors.New("account not found")
 	}
 	rt.mu.RLock()
-	dir := filepath.Join(m.cfg.BackupDir, rt.rec.StorageDirName)
+	dir := m.accountRootPath(rt.rec.StorageDirName)
 	rt.mu.RUnlock()
 	return dir, nil
+}
+
+func (m *Manager) AccountFilesDir(accountID string) (string, error) {
+	dir, err := m.AccountBackupDir(accountID)
+	if err != nil {
+		return "", err
+	}
+	filesDir := filepath.Join(dir, "Files")
+	if err := os.MkdirAll(filesDir, 0o775); err != nil {
+		return "", err
+	}
+	return filesDir, nil
 }
 
 func (m *Manager) AccountRunBase(accountID string) (string, error) {
@@ -205,7 +282,12 @@ func (m *Manager) AccountRunBase(accountID string) (string, error) {
 	return rt.smb.RunBase, nil
 }
 
-func (m *Manager) Create(label, displayName string) (StatusView, error) {
+func (m *Manager) Create(label, displayName, storageDirName string) (StatusView, error) {
+	cleanDir, err := SanitizeStorageDirName(storageDirName)
+	if err != nil {
+		return StatusView{}, err
+	}
+
 	m.mu.Lock()
 	id := "acct-" + randomID()
 	slot := m.nextSlotLocked()
@@ -215,11 +297,21 @@ func (m *Manager) Create(label, displayName string) (StatusView, error) {
 	if displayName == "" {
 		displayName = m.cfg.GetSettings().DisplayName
 	}
+	dirName := id
+	if cleanDir != "" {
+		for _, rt := range m.runtimes {
+			if storageDirsConflict(rt.rec.StorageDirName, cleanDir) {
+				m.mu.Unlock()
+				return StatusView{}, fmt.Errorf("%w: 存储目录 %q 与其他账号目录冲突", ErrInvalidInput, cleanDir)
+			}
+		}
+		dirName = cleanDir
+	}
 	rec := Record{
 		ID:              id,
 		Label:           label,
 		Slot:            slot,
-		StorageDirName:  id,
+		StorageDirName:  dirName,
 		DisplayName:     displayName,
 		DirectedTargets: []string{},
 		Paused:          false,
@@ -231,15 +323,16 @@ func (m *Manager) Create(label, displayName string) (StatusView, error) {
 		return StatusView{}, err
 	}
 	m.mu.Lock()
-	err := m.saveIndexLocked()
+	err = m.saveIndexLocked()
 	m.mu.Unlock()
 	if err != nil {
 		return StatusView{}, err
 	}
 	m.diag.Info("accounts", id, "Created new isolated account slot", map[string]any{
-		"slot":    slot,
-		"kcpPort": m.cfg.KCPPortBase + slot,
-		"smbPort": m.cfg.SMBPortBase + slot,
+		"slot":           slot,
+		"storageDirName": dirName,
+		"kcpPort":        m.cfg.KCPPortBase + slot,
+		"smbPort":        m.cfg.SMBPortBase + slot,
 	})
 	return m.Get(id)
 }
@@ -259,9 +352,31 @@ func resolveSMBUser() string {
 }
 
 func (m *Manager) startAccount(rec Record) error {
-	backupRoot := filepath.Join(m.cfg.BackupDir, rec.StorageDirName)
-	if err := os.MkdirAll(filepath.Join(backupRoot, "backups"), 0o775); err != nil {
+	backupRoot := m.accountRootPath(rec.StorageDirName)
+	backupsDir := filepath.Join(backupRoot, "backups")
+	if err := os.MkdirAll(backupsDir, 0o775); err != nil {
 		return err
+	}
+	legacyDevices := filepath.Join(backupsDir, ".devices")
+	newDevices := filepath.Join(backupsDir, "devices")
+	if fi, err := os.Lstat(legacyDevices); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
+		if nfi, nerr := os.Lstat(newDevices); nerr == nil && nfi.Mode()&os.ModeSymlink == 0 && nfi.IsDir() {
+			if entries, rerr := os.ReadDir(newDevices); rerr == nil && len(entries) == 0 {
+				_ = os.Remove(newDevices)
+			}
+		}
+		if _, err := os.Stat(newDevices); os.IsNotExist(err) {
+			if err := os.Rename(legacyDevices, newDevices); err != nil {
+				m.diag.Warn("accounts", rec.ID, "Failed to migrate legacy .devices directory", map[string]any{"error": err.Error()})
+			} else {
+				m.diag.Info("accounts", rec.ID, "Migrated legacy .devices directory to devices", nil)
+			}
+		}
+	}
+	if !backup.HasLegacyDevices(backupRoot) {
+		if err := backup.EnsureFlatLayout(backupRoot); err != nil {
+			m.diag.Warn("accounts", rec.ID, "Failed to initialize flat backup layout", map[string]any{"error": err.Error()})
+		}
 	}
 	smbUser := resolveSMBUser()
 	publicSMB := m.cfg.SMBPortBase + rec.Slot
@@ -274,7 +389,10 @@ func (m *Manager) startAccount(rec Record) error {
 	if err != nil {
 		return err
 	}
-	if err := smbInst.Start(); err != nil {
+	if m.cfg.SharedDirAvailable() {
+		smbInst.SetSharedPath(m.cfg.SharedDir)
+	}
+	if err := smbInst.StartWithPaused(rec.Paused); err != nil {
 		return err
 	}
 
@@ -282,9 +400,10 @@ func (m *Manager) startAccount(rec Record) error {
 		rec:        rec,
 		smb:        smbInst,
 		qr:         QRState{State: "idle"},
-		lastSample: time.Now(),
-		stopCh:     make(chan struct{}),
-		cloudDelCh: make(chan struct{}, 1),
+		lastSample:    time.Now(),
+		stopCh:        make(chan struct{}),
+		cloudDelCh:    make(chan struct{}, 1),
+		shutdownAckCh: make(chan struct{}, 1),
 	}
 
 	m.mu.Lock()
@@ -344,7 +463,7 @@ func (m *Manager) launchEngine(rt *runtime, kcpPort int) <-chan error {
 	targets := append([]string(nil), rt.rec.DirectedTargets...)
 	rt.mu.RUnlock()
 
-	backupRoot := filepath.Join(m.cfg.BackupDir, rec.StorageDirName)
+	backupRoot := m.accountRootPath(rec.StorageDirName)
 	proto := m.cfg.GetSettings().Protocol
 	unauthSec := proto.UnauthIdleTimeoutSec
 	if unauthSec < 5 {
@@ -369,6 +488,9 @@ func (m *Manager) launchEngine(rt *runtime, kcpPort int) <-chan error {
 	}
 	if rec.Paused {
 		args = append(args, "--paused")
+	}
+	if m.cfg.SharedDirAvailable() {
+		args = append(args, "--extra-share", "Shared")
 	}
 	for _, t := range targets {
 		args = append(args, "--directed-target", t)
@@ -528,6 +650,11 @@ func (m *Manager) handleEngineEvent(rt *runtime, event string, data map[string]a
 	case "cloud_device_deleted":
 		select {
 		case rt.cloudDelCh <- struct{}{}:
+		default:
+		}
+	case "shutdown_ack":
+		select {
+		case rt.shutdownAckCh <- struct{}{}:
 		default:
 		}
 	}
@@ -721,8 +848,91 @@ func (m *Manager) Update(id string, label, displayName *string, paused *bool, ta
 	if err != nil {
 		return StatusView{}, err
 	}
+	if paused != nil {
+		if *paused {
+			rt.smb.Pause()
+		} else if rerr := rt.smb.Resume(); rerr != nil {
+			m.diag.Warn("samba", rt.rec.ID, "Failed to resume SMB proxy", map[string]any{"error": rerr.Error()})
+		}
+	}
 	_ = m.sendCmd(rt, cmd)
 	return m.viewOf(rt), nil
+}
+
+// UpdateStorageDir hot-switches an account to a different directory under STORAGE_DIR without deleting old data.
+func (m *Manager) UpdateStorageDir(id, rawStorageDir string) (StatusView, error) {
+	cleanDir, err := SanitizeStorageDirName(rawStorageDir)
+	if err != nil {
+		return StatusView{}, err
+	}
+	if cleanDir == "" {
+		return StatusView{}, fmt.Errorf("%w: 存储目录不能为空", ErrInvalidInput)
+	}
+
+	m.mu.Lock()
+	rt, ok := m.runtimes[id]
+	if !ok {
+		m.mu.Unlock()
+		return StatusView{}, errors.New("account not found")
+	}
+	rt.mu.RLock()
+	curDir := rt.rec.StorageDirName
+	recCopy := rt.rec
+	rt.mu.RUnlock()
+	if curDir == cleanDir {
+		m.mu.Unlock()
+		return m.viewOf(rt), nil
+	}
+	for otherID, otherRT := range m.runtimes {
+		if otherID == id {
+			continue
+		}
+		otherRT.mu.RLock()
+		otherDir := otherRT.rec.StorageDirName
+		otherRT.mu.RUnlock()
+		if storageDirsConflict(otherDir, cleanDir) {
+			m.mu.Unlock()
+			return StatusView{}, fmt.Errorf("%w: 存储目录 %q 与其他账号目录冲突", ErrInvalidInput, cleanDir)
+		}
+	}
+	recCopy.StorageDirName = cleanDir
+	m.mu.Unlock()
+
+	rt.stopOnce.Do(func() { close(rt.stopCh) })
+	m.gracefulStopEngine(rt)
+	rt.smb.Stop()
+
+	if err := m.startAccount(recCopy); err != nil {
+		recCopy.StorageDirName = curDir
+		_ = m.startAccount(recCopy)
+		return StatusView{}, err
+	}
+	m.mu.Lock()
+	saveErr := m.saveIndexLocked()
+	m.mu.Unlock()
+	if saveErr != nil {
+		return StatusView{}, saveErr
+	}
+	m.diag.Info("accounts", id, "Switched account storage directory", map[string]any{
+		"from": curDir,
+		"to":   cleanDir,
+	})
+	return m.Get(id)
+}
+
+func (m *Manager) gracefulStopEngine(rt *runtime) {
+	if err := m.sendCmd(rt, map[string]any{"cmd": "shutdown"}); err == nil {
+		select {
+		case <-rt.shutdownAckCh:
+		case <-time.After(350 * time.Millisecond):
+		}
+	}
+	rt.mu.RLock()
+	cmd := rt.cmd
+	rt.mu.RUnlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
 }
 
 func (m *Manager) Delete(id string, deleteData bool) error {
@@ -748,18 +958,18 @@ func (m *Manager) Delete(id string, deleteData bool) error {
 		}
 	}
 
-	_ = m.sendCmd(rt, map[string]any{"cmd": "shutdown"})
-	rt.mu.RLock()
-	cmd := rt.cmd
-	rt.mu.RUnlock()
-	if cmd != nil && cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-	}
+	m.gracefulStopEngine(rt)
 	rt.smb.Stop()
 	_ = os.RemoveAll(rt.smb.RunBase)
 	_ = os.RemoveAll(filepath.Join(m.cfg.DataDir, "accounts", id))
 	if deleteData {
-		_ = os.RemoveAll(filepath.Join(m.cfg.BackupDir, rt.rec.StorageDirName))
+		if rt.rec.StorageDirName == "." {
+			for _, managed := range []string{"backups", ".AllBackup", ".AppBackup", ".hypervault-trash", "Files"} {
+				_ = os.RemoveAll(filepath.Join(m.cfg.BackupDir, managed))
+			}
+		} else {
+			_ = os.RemoveAll(m.accountRootPath(rt.rec.StorageDirName))
+		}
 	}
 	m.diag.Info("accounts", id, "Removed account", map[string]any{"deleteBackupData": deleteData})
 	return err
@@ -774,14 +984,15 @@ func (m *Manager) Shutdown() {
 	}
 	m.mu.RUnlock()
 
+	var wg sync.WaitGroup
 	for _, rt := range list {
-		_ = m.sendCmd(rt, map[string]any{"cmd": "shutdown"})
-		rt.mu.RLock()
-		cmd := rt.cmd
-		rt.mu.RUnlock()
-		if cmd != nil && cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		}
-		rt.smb.Stop()
+		wg.Add(1)
+		go func(r *runtime) {
+			defer wg.Done()
+			r.stopOnce.Do(func() { close(r.stopCh) })
+			m.gracefulStopEngine(r)
+			r.smb.Stop()
+		}(rt)
 	}
+	wg.Wait()
 }

@@ -55,6 +55,7 @@ type Snapshot struct {
 	Kind          string `json:"kind"` // full (.AllBackup), app (.AppBackup), album
 	Name          string `json:"name"`
 	Path          string `json:"path"`
+	RelPath       string `json:"relPath,omitempty"`
 	Status        string `json:"status"` // complete, descriptor_only, in_progress
 	HasDescriptor bool   `json:"hasDescriptor"`
 	HasEndMarker  bool   `json:"hasEndMarker"`
@@ -284,6 +285,11 @@ func ParseDescriptor(path string) (Descriptor, error) {
 	return desc, nil
 }
 
+// SplitDeviceDirName extracts the human-readable device name and short ID from "<Name>--<id>".
+func SplitDeviceDirName(name string) (display, id string) {
+	return splitDeviceDirName(name)
+}
+
 func splitDeviceDirName(name string) (display, id string) {
 	if idx := strings.LastIndex(name, "--"); idx > 0 {
 		return name[:idx], name[idx+2:]
@@ -310,100 +316,193 @@ func dirStats(root string) (total int64, count int, mod time.Time) {
 	return
 }
 
-// ScanAccount enumerates all snapshots under <accountBackupDir>/backups/.devices/.
-func ScanAccount(accountID, accountBackupDir string) []Snapshot {
-	devicesDir := filepath.Join(accountBackupDir, "backups", ".devices")
-	entries, err := os.ReadDir(devicesDir)
-	if err != nil {
-		return []Snapshot{}
+// DevicesSubdir returns "devices" by default, falling back to legacy ".devices" only when it exists without "devices".
+func DevicesSubdir(accountBackupDir string) string {
+	newDir := filepath.Join(accountBackupDir, "backups", "devices")
+	if fi, err := os.Stat(newDir); err == nil && fi.IsDir() {
+		return "devices"
 	}
-	var out []Snapshot
-	for _, devEntry := range entries {
-		if !devEntry.IsDir() || strings.HasPrefix(devEntry.Name(), ".") {
-			continue
-		}
-		devPath := filepath.Join(devicesDir, devEntry.Name())
-		devName, devID := splitDeviceDirName(devEntry.Name())
+	legacyDir := filepath.Join(accountBackupDir, "backups", ".devices")
+	if fi, err := os.Stat(legacyDir); err == nil && fi.IsDir() {
+		return ".devices"
+	}
+	return "devices"
+}
 
-		for _, kindSpec := range []struct {
-			folder string
-			kind   string
-		}{
-			{".AllBackup", "full"},
-			{".AppBackup", "app"},
-		} {
-			kindPath := filepath.Join(devPath, kindSpec.folder)
-			snaps, err := os.ReadDir(kindPath)
-			if err != nil {
+// EnsureFlatLayout initializes backups/AllBackup and backups/AppBackup plus internal .AllBackup/.AppBackup symlinks.
+func EnsureFlatLayout(accountBackupDir string) error {
+	allDir := filepath.Join(accountBackupDir, "backups", "AllBackup")
+	appDir := filepath.Join(accountBackupDir, "backups", "AppBackup")
+	if err := os.MkdirAll(allDir, 0o775); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(appDir, 0o775); err != nil {
+		return err
+	}
+	for _, pair := range []struct {
+		dot    string
+		target string
+	}{
+		{".AllBackup", filepath.Join("backups", "AllBackup")},
+		{".AppBackup", filepath.Join("backups", "AppBackup")},
+	} {
+		linkPath := filepath.Join(accountBackupDir, pair.dot)
+		if fi, err := os.Lstat(linkPath); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
 				continue
 			}
-			for _, sn := range snaps {
-				if !sn.IsDir() {
+			if fi.IsDir() {
+				if entries, rerr := os.ReadDir(linkPath); rerr == nil && len(entries) == 0 {
+					_ = os.Remove(linkPath)
+				} else {
 					continue
 				}
-				snapPath := filepath.Join(kindPath, sn.Name())
-				_, errDesc := os.Stat(filepath.Join(snapPath, "descript.xml"))
-				_, errEnd := os.Stat(filepath.Join(snapPath, "end"))
-				hasDesc := errDesc == nil
-				hasEnd := errEnd == nil
-				status := "in_progress"
-				if hasDesc && hasEnd {
-					status = "complete"
-				} else if hasDesc {
-					status = "descriptor_only"
-				}
-				size, count, mod := dirStats(snapPath)
-				if mod.IsZero() {
-					if fi, err := sn.Info(); err == nil {
-						mod = fi.ModTime()
-					}
-				}
-				out = append(out, Snapshot{
-					ID:            fmt.Sprintf("%s/%s/%s/%s", accountID, devEntry.Name(), kindSpec.folder, sn.Name()),
-					AccountID:     accountID,
-					DeviceDir:     devEntry.Name(),
-					DeviceID:      devID,
-					DeviceName:    devName,
-					Kind:          kindSpec.kind,
-					Name:          sn.Name(),
-					Path:          snapPath,
-					Status:        status,
-					HasDescriptor: hasDesc,
-					HasEndMarker:  hasEnd,
-					TotalBytes:    size,
-					FileCount:     count,
-					ModTime:       mod.UTC().Format(time.RFC3339),
-				})
-			}
-		}
-
-		// Also surface album / media backup folders directly under device dir
-		subEntries, _ := os.ReadDir(devPath)
-		for _, sub := range subEntries {
-			if !sub.IsDir() || strings.HasPrefix(sub.Name(), ".") {
+			} else {
 				continue
 			}
-			albumPath := filepath.Join(devPath, sub.Name())
-			size, count, mod := dirStats(albumPath)
-			if mod.IsZero() {
-				if fi, err := sub.Info(); err == nil {
-					mod = fi.ModTime()
+		}
+		_ = os.Symlink(pair.target, linkPath)
+	}
+	return nil
+}
+
+// HasLegacyDevices returns true when backups/devices or backups/.devices contains at least one device folder.
+func HasLegacyDevices(accountBackupDir string) bool {
+	for _, sub := range []string{"devices", ".devices"} {
+		dir := filepath.Join(accountBackupDir, "backups", sub)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ScanAccount enumerates snapshots in both flat (backups/AllBackup, backups/AppBackup)
+// and legacy (backups/devices/<Device>/.AllBackup, .AppBackup) layouts, deduplicating by real path.
+func ScanAccount(accountID, accountBackupDir string) []Snapshot {
+	var out []Snapshot
+	seen := make(map[string]bool)
+
+	addSnap := func(s Snapshot) {
+		key := filepath.Clean(s.Path)
+		if realP, err := filepath.EvalSymlinks(s.Path); err == nil {
+			key = filepath.Clean(realP)
+		}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, s)
+	}
+
+	buildSnap := func(id, devDir, devID, devName, kind, name, snapPath, relPath string, sn fs.DirEntry) Snapshot {
+		_, errDesc := os.Stat(filepath.Join(snapPath, "descript.xml"))
+		_, errEnd := os.Stat(filepath.Join(snapPath, "end"))
+		hasDesc := errDesc == nil
+		hasEnd := errEnd == nil
+		status := "in_progress"
+		if hasDesc && hasEnd {
+			status = "complete"
+		} else if hasDesc {
+			status = "descriptor_only"
+		}
+		if devName == "" && hasDesc {
+			if desc, err := ParseDescriptor(filepath.Join(snapPath, "descript.xml")); err == nil && desc.DeviceName != "" {
+				devName = desc.DeviceName
+			}
+		}
+		if devName == "" {
+			devName = "智能存储设备"
+		}
+		size, count, mod := dirStats(snapPath)
+		if mod.IsZero() {
+			if fi, err := sn.Info(); err == nil {
+				mod = fi.ModTime()
+			}
+		}
+		return Snapshot{
+			ID:            id,
+			AccountID:     accountID,
+			DeviceDir:     devDir,
+			DeviceID:      devID,
+			DeviceName:    devName,
+			Kind:          kind,
+			Name:          name,
+			Path:          snapPath,
+			RelPath:       relPath,
+			Status:        status,
+			HasDescriptor: hasDesc,
+			HasEndMarker:  hasEnd,
+			TotalBytes:    size,
+			FileCount:     count,
+			ModTime:       mod.UTC().Format(time.RFC3339),
+		}
+	}
+
+	// 1. Flat layout: backups/AllBackup/<snap> and backups/AppBackup/<snap>
+	for _, kindSpec := range []struct {
+		folder    string
+		dotFolder string
+		kind      string
+	}{
+		{"AllBackup", ".AllBackup", "full"},
+		{"AppBackup", ".AppBackup", "app"},
+	} {
+		kindPath := filepath.Join(accountBackupDir, "backups", kindSpec.folder)
+		snaps, err := os.ReadDir(kindPath)
+		if err != nil {
+			continue
+		}
+		for _, sn := range snaps {
+			if !sn.IsDir() || strings.HasPrefix(sn.Name(), ".") {
+				continue
+			}
+			snapPath := filepath.Join(kindPath, sn.Name())
+			relPath := filepath.ToSlash(filepath.Join("backups", kindSpec.folder, sn.Name()))
+			id := fmt.Sprintf("%s/%s/%s", accountID, kindSpec.dotFolder, sn.Name())
+			addSnap(buildSnap(id, "", "", "", kindSpec.kind, sn.Name(), snapPath, relPath, sn))
+		}
+	}
+
+	// 2. Legacy layout: backups/devices/<Device>/.AllBackup/<snap> (with .devices fallback)
+	devSubdir := DevicesSubdir(accountBackupDir)
+	devicesDir := filepath.Join(accountBackupDir, "backups", devSubdir)
+	if entries, err := os.ReadDir(devicesDir); err == nil {
+		for _, devEntry := range entries {
+			if !devEntry.IsDir() || strings.HasPrefix(devEntry.Name(), ".") {
+				continue
+			}
+			devPath := filepath.Join(devicesDir, devEntry.Name())
+			devName, devID := splitDeviceDirName(devEntry.Name())
+
+			for _, kindSpec := range []struct {
+				folder string
+				kind   string
+			}{
+				{".AllBackup", "full"},
+				{".AppBackup", "app"},
+			} {
+				kindPath := filepath.Join(devPath, kindSpec.folder)
+				snaps, err := os.ReadDir(kindPath)
+				if err != nil {
+					continue
+				}
+				for _, sn := range snaps {
+					if !sn.IsDir() {
+						continue
+					}
+					snapPath := filepath.Join(kindPath, sn.Name())
+					relPath := filepath.ToSlash(filepath.Join("backups", devSubdir, devEntry.Name(), kindSpec.folder, sn.Name()))
+					id := fmt.Sprintf("%s/%s/%s/%s", accountID, devEntry.Name(), kindSpec.folder, sn.Name())
+					addSnap(buildSnap(id, devEntry.Name(), devID, devName, kindSpec.kind, sn.Name(), snapPath, relPath, sn))
 				}
 			}
-			out = append(out, Snapshot{
-				ID:         fmt.Sprintf("%s/%s/%s", accountID, devEntry.Name(), sub.Name()),
-				AccountID:  accountID,
-				DeviceDir:  devEntry.Name(),
-				DeviceID:   devID,
-				DeviceName: devName,
-				Kind:       "album",
-				Name:       sub.Name(),
-				Path:       albumPath,
-				Status:     "complete",
-				TotalBytes: size,
-				FileCount:  count,
-				ModTime:    mod.UTC().Format(time.RFC3339),
-			})
 		}
 	}
 
@@ -656,9 +755,33 @@ func ResolveConfined(baseDir, relPath string) (string, error) {
 		return "", errors.New("path escapes root directory")
 	}
 	if realBase, err := filepath.EvalSymlinks(absBase); err == nil {
+		sep := string(os.PathSeparator)
+		if rel != "." {
+			cur := absBase
+			for _, seg := range strings.Split(rel, sep) {
+				cur = filepath.Join(cur, seg)
+				fi, lerr := os.Lstat(cur)
+				if errors.Is(lerr, os.ErrNotExist) {
+					break
+				}
+				if lerr != nil {
+					return "", lerr
+				}
+				if fi.Mode()&os.ModeSymlink != 0 {
+					realCur, eerr := filepath.EvalSymlinks(cur)
+					if eerr != nil {
+						return "", errors.New("symlink escapes or is invalid")
+					}
+					rrel, rerr := filepath.Rel(realBase, realCur)
+					if rerr != nil || rrel == ".." || strings.HasPrefix(rrel, ".."+sep) {
+						return "", errors.New("symlink escapes root directory")
+					}
+				}
+			}
+		}
 		if realTarget, err := filepath.EvalSymlinks(target); err == nil {
-			rrel, err := filepath.Rel(realBase, realTarget)
-			if err != nil || rrel == ".." || strings.HasPrefix(rrel, ".."+string(os.PathSeparator)) {
+			rrel, rerr := filepath.Rel(realBase, realTarget)
+			if rerr != nil || rrel == ".." || strings.HasPrefix(rrel, ".."+sep) {
 				return "", errors.New("symlink escapes root directory")
 			}
 		}
@@ -668,6 +791,14 @@ func ResolveConfined(baseDir, relPath string) (string, error) {
 
 func ListDir(baseDir, relPath string) ([]FileEntry, error) {
 	target, err := ResolveConfined(baseDir, relPath)
+	if err != nil {
+		return nil, err
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return nil, err
+	}
+	baseRel, err := filepath.Rel(absBase, target)
 	if err != nil {
 		return nil, err
 	}
@@ -681,7 +812,10 @@ func ListDir(baseDir, relPath string) ([]FileEntry, error) {
 		if err != nil {
 			continue
 		}
-		childRel := filepath.ToSlash(filepath.Join(strings.TrimPrefix(relPath, "/"), e.Name()))
+		childRel := e.Name()
+		if baseRel != "." && baseRel != "" {
+			childRel = filepath.ToSlash(filepath.Join(baseRel, e.Name()))
+		}
 		out = append(out, FileEntry{
 			Name:    e.Name(),
 			RelPath: childRel,
@@ -759,4 +893,180 @@ func addFileToZip(zw *zip.Writer, filePath, archiveName string) error {
 	defer f.Close()
 	_, err = io.Copy(writer, f)
 	return err
+}
+
+// CollectAppFiles resolves all files belonging to a descriptor item (single or chunked .bak, media zip, and .split APK).
+func CollectAppFiles(snapshotPath string, item DescriptorItem) (files []string, hasChunks bool, err error) {
+	entries, err := os.ReadDir(snapshotPath)
+	if err != nil {
+		return nil, false, err
+	}
+	fileSet := make(map[string]bool)
+	chunkGroups := make(map[string]map[int]string)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		fileSet[name] = true
+		if m := chunkSuffixRe.FindStringSubmatch(name); m != nil {
+			base := m[1]
+			idx, _ := strconv.Atoi(m[2])
+			if chunkGroups[base] == nil {
+				chunkGroups[base] = make(map[int]string)
+			}
+			chunkGroups[base][idx] = name
+		}
+	}
+
+	collectTarget := func(baseName string) (bool, error) {
+		if baseName == "" {
+			return false, nil
+		}
+		if fileSet[baseName] {
+			files = append(files, filepath.Join(snapshotPath, baseName))
+			return true, nil
+		}
+		if chunks, ok := chunkGroups[baseName]; ok && len(chunks) > 0 {
+			for i := 0; i < len(chunks); i++ {
+				fn, exists := chunks[i]
+				if !exists {
+					return false, fmt.Errorf("missing chunk %s.%03d", baseName, i)
+				}
+				files = append(files, filepath.Join(snapshotPath, fn))
+			}
+			hasChunks = true
+			return true, nil
+		}
+		return false, nil
+	}
+
+	if _, err := collectTarget(item.FileName); err != nil {
+		return nil, false, err
+	}
+	if item.PackageName == "com.tencent.mm" {
+		if _, err := collectTarget("backup_wechat.zip"); err != nil {
+			return nil, false, err
+		}
+	} else if item.PackageName == "com.tencent.mobileqq" {
+		if _, err := collectTarget("backup_qq.zip"); err != nil {
+			return nil, false, err
+		}
+	}
+	if item.SplitFile != "" && fileSet[item.SplitFile] {
+		files = append(files, filepath.Join(snapshotPath, item.SplitFile))
+	}
+	if len(files) == 0 {
+		return nil, false, os.ErrNotExist
+	}
+	return files, hasChunks, nil
+}
+
+// StreamFilesZIP streams an explicit list of files into a STORE-mode ZIP HTTP response.
+func StreamFilesZIP(w http.ResponseWriter, files []string, zipName string) error {
+	if len(files) == 0 {
+		return os.ErrNotExist
+	}
+	if zipName == "" {
+		zipName = "export.zip"
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(zipName)))
+
+	zw := zip.NewWriter(w)
+	defer zw.Close()
+	for _, f := range files {
+		if err := addFileToZip(zw, f, filepath.Base(f)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// StreamMergedFile concatenates chunked backup files (.000, .001, ...) on the fly with exact Content-Length and zero temp disk.
+func StreamMergedFile(w http.ResponseWriter, snapshotPath, baseName string, writeBody bool) error {
+	if baseName == "" || strings.ContainsRune(baseName, '\x00') ||
+		strings.ContainsAny(baseName, `/\`) || baseName == "." || baseName == ".." {
+		return errors.New("invalid base file name")
+	}
+
+	singlePath, err := ResolveConfined(snapshotPath, baseName)
+	if err != nil {
+		return err
+	}
+	if info, err := os.Stat(singlePath); err == nil && !info.IsDir() {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(baseName)))
+		w.Header().Set("X-HyperVault-Chunks", "1")
+		if !writeBody {
+			w.WriteHeader(http.StatusOK)
+			return nil
+		}
+		f, err := os.Open(singlePath)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = io.Copy(w, f)
+		return err
+	}
+
+	entries, err := os.ReadDir(snapshotPath)
+	if err != nil {
+		return err
+	}
+	chunks := make(map[int]string)
+	sizes := make(map[int]int64)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		m := chunkSuffixRe.FindStringSubmatch(e.Name())
+		if m == nil || m[1] != baseName {
+			continue
+		}
+		idx, _ := strconv.Atoi(m[2])
+		fi, err := e.Info()
+		if err != nil {
+			return err
+		}
+		chunks[idx] = filepath.Join(snapshotPath, e.Name())
+		sizes[idx] = fi.Size()
+	}
+	if len(chunks) == 0 {
+		return os.ErrNotExist
+	}
+
+	var total int64
+	ordered := make([]string, 0, len(chunks))
+	for i := 0; i < len(chunks); i++ {
+		p, ok := chunks[i]
+		if !ok {
+			return fmt.Errorf("missing chunk %s.%03d", baseName, i)
+		}
+		ordered = append(ordered, p)
+		total += sizes[i]
+	}
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(baseName)))
+	w.Header().Set("X-HyperVault-Chunks", strconv.Itoa(len(ordered)))
+	if !writeBody {
+		w.WriteHeader(http.StatusOK)
+		return nil
+	}
+	for _, p := range ordered {
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(w, f)
+		_ = f.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+	}
+	return nil
 }

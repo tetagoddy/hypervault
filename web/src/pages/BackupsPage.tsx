@@ -41,7 +41,7 @@ export function BackupsPage({
   notify: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
   const [filterAcct, setFilterAcct] = useState(initialAccountFilter);
-  const [filterKind, setFilterKind] = useState<'all' | 'full' | 'app' | 'album'>('all');
+  const [filterKind, setFilterKind] = useState<'all' | 'full' | 'app'>('all');
   const [query, setQuery] = useState('');
   const [sortBy, setSortBy] = useState<'time' | 'size' | 'pinned'>('time');
 
@@ -183,7 +183,6 @@ export function BackupsPage({
                 { value: 'all', label: '全部' },
                 { value: 'full', label: '整机' },
                 { value: 'app', label: '应用' },
-                { value: 'album', label: '相册' },
               ]}
               onChange={setFilterKind}
             />
@@ -246,7 +245,7 @@ export function BackupsPage({
                     </td>
                     <td>
                       <span className="badge badge-neutral">
-                        {s.kind === 'full' ? '整机' : s.kind === 'app' ? '应用' : '相册'}
+                        {s.kind === 'full' ? '整机' : '应用'}
                       </span>
                     </td>
                     <td className="num">

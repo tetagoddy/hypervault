@@ -133,7 +133,7 @@ class PathInfo:
     absolute_path: str
     total_size: int
     available_size: int
-    show_path_info: str = ""
+    show_path_info: bool = False
     sub_paths: Tuple[object, ...] = ()
 
     def to_wire(self) -> Dict[str, object]:

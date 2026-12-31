@@ -119,7 +119,22 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/backups/preview", s.requireAuth(s.handlePreviewFile))
 	mux.HandleFunc("GET /api/v1/backups/download", s.requireAuth(s.handleDownloadFile))
 	mux.HandleFunc("GET /api/v1/backups/zip", s.requireAuth(s.handleDownloadZIP))
+	mux.HandleFunc("GET /api/v1/backups/export-app", s.requireAuth(s.handleExportApp))
+	mux.HandleFunc("GET /api/v1/backups/merge-stream", s.requireAuth(s.handleMergeStream))
 	mux.HandleFunc("POST /api/v1/backups/trash", s.requireAuth(s.handleTrashSnapshot))
+
+	mux.HandleFunc("GET /api/v1/storage/browse", s.requireAuth(s.handleStorageBrowse))
+	mux.HandleFunc("POST /api/v1/storage/mkdir", s.requireAuth(s.handleStorageMkdir))
+
+	mux.HandleFunc("GET /api/v1/drive/roots", s.requireAuth(s.handleDriveRoots))
+	mux.HandleFunc("GET /api/v1/drive/list", s.requireAuth(s.handleDriveList))
+	mux.HandleFunc("POST /api/v1/drive/mkdir", s.requireAuth(s.handleDriveMkdir))
+	mux.HandleFunc("POST /api/v1/drive/upload", s.requireAuth(s.handleDriveUpload))
+	mux.HandleFunc("POST /api/v1/drive/rename", s.requireAuth(s.handleDriveRename))
+	mux.HandleFunc("DELETE /api/v1/drive/item", s.requireAuth(s.handleDriveDelete))
+	mux.HandleFunc("POST /api/v1/drive/batch-delete", s.requireAuth(s.handleDriveBatchDelete))
+	mux.HandleFunc("GET /api/v1/drive/download", s.requireAuth(s.handleDriveDownload))
+	mux.HandleFunc("GET /api/v1/drive/preview", s.requireAuth(s.handleDrivePreview))
 
 	mux.HandleFunc("GET /api/v1/restore", s.requireAuth(s.handleListRestores))
 	mux.HandleFunc("POST /api/v1/restore", s.requireAuth(s.handleArmRestore))
@@ -261,6 +276,9 @@ func (s *Server) allSnapshots() []backup.Snapshot {
 	var out []backup.Snapshot
 	for _, acct := range s.accounts.List() {
 		dir := filepath.Join(s.cfg.BackupDir, acct.StorageDirName)
+		if acct.StorageDirName == "." || acct.StorageDirName == "" {
+			dir = filepath.Clean(s.cfg.BackupDir)
+		}
 		out = append(out, backup.ScanAccount(acct.ID, dir)...)
 	}
 	if out == nil {
@@ -271,6 +289,22 @@ func (s *Server) allSnapshots() []backup.Snapshot {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ModTime > out[j].ModTime })
 	return out
+}
+
+func hasActiveDevicePeer(peers []accounts.PeerInfo, deviceID string) bool {
+	for _, p := range peers {
+		if p.DeviceType == 21 {
+			continue
+		}
+		if deviceID != "" {
+			if strings.EqualFold(p.DeviceID, deviceID) {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
@@ -289,15 +323,47 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	acctBytes := make(map[string]int64, len(accts))
 	acctCount := make(map[string]int, len(accts))
 
+	type stalledSnapshotItem struct {
+		ID         string `json:"id"`
+		AccountID  string `json:"accountId"`
+		DeviceName string `json:"deviceName"`
+		Name       string `json:"name"`
+		ModTime    string `json:"modTime"`
+		AgeMinutes int    `json:"ageMinutes"`
+		TotalBytes int64  `json:"totalBytes"`
+	}
+
+	acctByID := make(map[string]accounts.StatusView, len(accts))
 	for _, a := range accts {
+		acctByID[a.ID] = a
 		rxRate += a.SMBRxRate
 		txRate += a.SMBTxRate
 		onlinePeers += len(a.Peers)
 	}
+	stalledSnapshots := make([]stalledSnapshotItem, 0)
+	now := time.Now()
 	for _, sn := range snaps {
 		totalBytes += sn.TotalBytes
 		acctBytes[sn.AccountID] += sn.TotalBytes
 		acctCount[sn.AccountID]++
+		if sn.Status == "in_progress" {
+			if acct, ok := acctByID[sn.AccountID]; ok && acct.SMBRxRate == 0 && hasActiveDevicePeer(acct.Peers, sn.DeviceID) {
+				if mt, err := time.Parse(time.RFC3339, sn.ModTime); err == nil {
+					age := now.Sub(mt)
+					if age >= 3*time.Minute && age <= 24*time.Hour {
+						stalledSnapshots = append(stalledSnapshots, stalledSnapshotItem{
+							ID:         sn.ID,
+							AccountID:  sn.AccountID,
+							DeviceName: sn.DeviceName,
+							Name:       sn.Name,
+							ModTime:    sn.ModTime,
+							AgeMinutes: int(age.Minutes()),
+							TotalBytes: sn.TotalBytes,
+						})
+					}
+				}
+			}
+		}
 	}
 	accountStorage := make([]acctStorageItem, 0, len(accts))
 	for _, a := range accts {
@@ -313,6 +379,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	var trashBytes int64
 	for _, a := range accts {
 		dir := filepath.Join(s.cfg.BackupDir, a.StorageDirName)
+		if a.StorageDirName == "." || a.StorageDirName == "" {
+			dir = filepath.Clean(s.cfg.BackupDir)
+		}
 		for _, it := range trash.List(a.ID, dir) {
 			trashCount++
 			trashBytes += it.SizeBytes
@@ -352,8 +421,11 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		"recentSnapshots": recentSnaps,
 		"trashCount":      trashCount,
 		"trashBytes":      trashBytes,
-		"lowSpaceWarnGb":  st.LowSpaceWarnGB,
-		"lowSpaceAlert":   lowSpaceAlert,
+		"lowSpaceWarnGb":   st.LowSpaceWarnGB,
+		"lowSpaceAlert":    lowSpaceAlert,
+		"sharedAvailable":  s.cfg.SharedDirAvailable(),
+		"sharedDir":        s.cfg.SharedDir,
+		"stalledSnapshots": stalledSnapshots,
 	})
 }
 
@@ -363,13 +435,18 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Label       string `json:"label"`
-		DisplayName string `json:"displayName"`
+		Label          string `json:"label"`
+		DisplayName    string `json:"displayName"`
+		StorageDirName string `json:"storageDirName"`
 	}
 	_ = readJSON(r, &req)
-	view, err := s.accounts.Create(strings.TrimSpace(req.Label), strings.TrimSpace(req.DisplayName))
+	view, err := s.accounts.Create(strings.TrimSpace(req.Label), strings.TrimSpace(req.DisplayName), strings.TrimSpace(req.StorageDirName))
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		code := http.StatusInternalServerError
+		if isInvalidAccountInput(err) {
+			code = http.StatusBadRequest
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusCreated, view)
@@ -385,9 +462,11 @@ func (s *Server) handleGetAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
 	var req struct {
 		Label           *string   `json:"label"`
 		DisplayName     *string   `json:"displayName"`
+		StorageDirName  *string   `json:"storageDirName"`
 		Paused          *bool     `json:"paused"`
 		DirectedTargets *[]string `json:"directedTargets"`
 	}
@@ -395,7 +474,20 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
 		return
 	}
-	view, err := s.accounts.Update(r.PathValue("id"), req.Label, req.DisplayName, req.Paused, req.DirectedTargets)
+	if req.StorageDirName != nil {
+		if acctDir, err := s.accounts.AccountBackupDir(id); err == nil {
+			s.fuse.StopAccount(id, acctDir)
+		}
+		if _, err := s.accounts.UpdateStorageDir(id, *req.StorageDirName); err != nil {
+			code := http.StatusNotFound
+			if isInvalidAccountInput(err) {
+				code = http.StatusBadRequest
+			}
+			writeJSON(w, code, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	view, err := s.accounts.Update(id, req.Label, req.DisplayName, req.Paused, req.DirectedTargets)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
@@ -747,6 +839,9 @@ func (s *Server) handleListTrash(w http.ResponseWriter, _ *http.Request) {
 	var out []trash.Item
 	for _, acct := range s.accounts.List() {
 		dir := filepath.Join(s.cfg.BackupDir, acct.StorageDirName)
+		if acct.StorageDirName == "." || acct.StorageDirName == "" {
+			dir = filepath.Clean(s.cfg.BackupDir)
+		}
 		out = append(out, trash.List(acct.ID, dir)...)
 	}
 	if out == nil {
@@ -793,6 +888,9 @@ func (s *Server) handleDeleteTrashItem(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleEmptyTrash(w http.ResponseWriter, _ *http.Request) {
 	for _, acct := range s.accounts.List() {
 		dir := filepath.Join(s.cfg.BackupDir, acct.StorageDirName)
+		if acct.StorageDirName == "." || acct.StorageDirName == "" {
+			dir = filepath.Clean(s.cfg.BackupDir)
+		}
 		_ = trash.Empty(dir)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1054,7 +1152,15 @@ func (s *Server) handleSelfTest(w http.ResponseWriter, _ *http.Request) {
 		raiseOverall("warn")
 	} else {
 		badAccts := make([]string, 0)
+		pausedCount := 0
 		for _, a := range accts {
+			if a.Paused {
+				pausedCount++
+				if !a.EngineRunning {
+					badAccts = append(badAccts, fmt.Sprintf("%s(引擎:%v/已暂停)", a.Label, a.EngineRunning))
+				}
+				continue
+			}
 			conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", a.SMBPort), 300*time.Millisecond)
 			tcpOK := err == nil
 			if conn != nil {
@@ -1073,11 +1179,18 @@ func (s *Server) handleSelfTest(w http.ResponseWriter, _ *http.Request) {
 			})
 			raiseOverall("error")
 		} else {
+			activeCount := len(accts) - pausedCount
+			detail := fmt.Sprintf("%d 个账号的协议引擎与 SMB 服务均运行正常", activeCount)
+			if pausedCount == len(accts) {
+				detail = fmt.Sprintf("%d 个账号当前均已手动暂停，协议引擎就绪", pausedCount)
+			} else if pausedCount > 0 {
+				detail = fmt.Sprintf("%d 个账号运行正常，%d 个账号已手动暂停", activeCount, pausedCount)
+			}
 			checks = append(checks, checkItem{
 				ID:     "accounts",
 				Name:   "账号与端口状态",
 				Status: "ok",
-				Detail: fmt.Sprintf("%d 个账号的协议引擎与 SMB 服务均运行正常", len(accts)),
+				Detail: detail,
 			})
 		}
 	}
@@ -1099,9 +1212,12 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"lowSpaceWarnGb": st.LowSpaceWarnGB,
 		"webhook":        st.Webhook,
 		"protocol":       st.Protocol,
-		"dataDir":        s.cfg.DataDir,
-		"backupDir":      s.cfg.BackupDir,
-		"runDir":         s.cfg.RunDir,
+		"dataDir":         s.cfg.DataDir,
+		"storageDir":      s.cfg.StorageDir,
+		"backupDir":       s.cfg.BackupDir,
+		"sharedDir":       s.cfg.SharedDir,
+		"sharedAvailable": s.cfg.SharedDirAvailable(),
+		"runDir":          s.cfg.RunDir,
 		"hostIp":         s.cfg.HostIP,
 		"kcpPortBase":    s.cfg.KCPPortBase,
 		"smbPortBase":    s.cfg.SMBPortBase,

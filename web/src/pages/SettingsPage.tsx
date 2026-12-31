@@ -50,11 +50,25 @@ export function SettingsPage({
   const [webUser, setWebUser] = useState('admin');
   const [password, setPassword] = useState('');
   const [authReq, setAuthReq] = useState(false);
-  const [paths, setPaths] = useState({ dataDir: '/data', backupDir: '/backups', runDir: '/run/hypervault' });
+  const [paths, setPaths] = useState({
+    dataDir: '/data',
+    storageDir: '/storage',
+    backupDir: '/backups',
+    runDir: '/run/hypervault',
+    sharedDir: '/share',
+    sharedAvailable: false,
+  });
   const [savingGeneral, setSavingGeneral] = useState(false);
   const [testingHook, setTestingHook] = useState(false);
   const [savingAuth, setSavingAuth] = useState(false);
   const [savedSig, setSavedSig] = useState('');
+  const [savedSnapshot, setSavedSnapshot] = useState<{
+    displayName: string;
+    cidrs: string;
+    lowSpaceWarnGb: number;
+    webhook: WebhookConfig;
+    protocol: ProtocolSettings;
+  } | null>(null);
   const hookUrlRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -78,7 +92,15 @@ export function SettingsPage({
         setProtocol(proto);
         setWebUser(s.webUser || 'admin');
         setAuthReq(s.authRequired);
-        setPaths({ dataDir: s.dataDir, backupDir: s.backupDir, runDir: s.runDir });
+        setPaths({
+          dataDir: s.dataDir,
+          storageDir: s.storageDir || s.backupDir,
+          backupDir: s.backupDir,
+          runDir: s.runDir,
+          sharedDir: s.sharedDir || '/share',
+          sharedAvailable: Boolean(s.sharedAvailable),
+        });
+        setSavedSnapshot({ displayName: s.displayName, cidrs: cidrText, lowSpaceWarnGb: warnGb, webhook: wh, protocol: proto });
         setSavedSig(JSON.stringify({ displayName: s.displayName, cidrs: cidrText, lowSpaceWarnGb: warnGb, webhook: wh, protocol: proto }));
       })
       .catch((e: unknown) => notify('err', e instanceof Error ? e.message : '加载设置失败'));
@@ -126,8 +148,9 @@ export function SettingsPage({
       });
       await onRefreshCore();
       setProtocol(normalizedProto);
+      setSavedSnapshot({ displayName, cidrs, lowSpaceWarnGb, webhook, protocol: normalizedProto });
       setSavedSig(JSON.stringify({ displayName, cidrs, lowSpaceWarnGb, webhook, protocol: normalizedProto }));
-      notify('ok', syncAccounts ? '设置已保存并实时生效' : '设置已保存并实时生效');
+      notify('ok', syncAccounts ? '设置已保存并同步到所有账号' : '设置已保存并实时生效');
     } catch (e: unknown) {
       notify('err', e instanceof Error ? e.message : '保存失败');
     } finally {
@@ -143,7 +166,26 @@ export function SettingsPage({
             <h1 className="page-title">系统设置</h1>
             {dirty && <span className="badge badge-warn">有未保存改动</span>}
           </div>
-          <p className="page-desc">调整广播名称、外观主题、空间提醒、消息推送与访问安全。</p>
+          <p className="page-desc">调整广播名称、外观主题、空间提醒、传输保护、消息推送与访问安全。</p>
+        </div>
+        <div className="row">
+          {dirty && savedSnapshot && (
+            <button
+              className="btn"
+              onClick={() => {
+                setDisplayName(savedSnapshot.displayName);
+                setCidrs(savedSnapshot.cidrs);
+                setLowSpaceWarnGb(savedSnapshot.lowSpaceWarnGb);
+                setWebhook(savedSnapshot.webhook);
+                setProtocol(savedSnapshot.protocol);
+              }}
+            >
+              放弃修改
+            </button>
+          )}
+          <button className="btn btn-primary" disabled={savingGeneral || !dirty} onClick={() => void saveGeneralAndWebhook()}>
+            {savingGeneral ? '保存中...' : '保存全部更改'}
+          </button>
         </div>
       </div>
 
@@ -187,10 +229,6 @@ export function SettingsPage({
               <label>允许访问 Web 界面的网段（CIDR，每行一条）</label>
               <textarea className="textarea mono" rows={4} value={cidrs} onChange={(e) => setCidrs(e.target.value)} />
             </div>
-
-            <button className="btn btn-primary" disabled={savingGeneral} onClick={() => void saveGeneralAndWebhook()}>
-              {savingGeneral ? '保存中...' : '保存常规设置'}
-            </button>
           </div>
 
           <div className="card">
@@ -273,10 +311,6 @@ export function SettingsPage({
                 </div>
               </div>
             </div>
-
-            <button className="btn btn-primary btn-sm" disabled={savingGeneral} onClick={() => void saveGeneralAndWebhook()}>
-              {savingGeneral ? '保存中...' : '保存连接保护设置'}
-            </button>
           </div>
         </div>
 
@@ -325,9 +359,6 @@ export function SettingsPage({
             </div>
 
             <div className="row">
-              <button className="btn btn-primary btn-sm" disabled={savingGeneral} onClick={() => void saveGeneralAndWebhook()}>
-                保存推送配置
-              </button>
               <button
                 className="btn btn-sm"
                 disabled={testingHook}
@@ -410,7 +441,7 @@ export function SettingsPage({
             <div style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--border)', display: 'grid', gap: 5, fontSize: 12 }}>
               {[
                 ['配置目录', paths.dataDir],
-                ['备份目录', paths.backupDir],
+                ['主存储目录', paths.storageDir],
                 ['运行隔离目录', paths.runDir],
               ].map(([k, v]) => (
                 <div key={k} className="row-between">
@@ -427,6 +458,24 @@ export function SettingsPage({
                   </button>
                 </div>
               ))}
+              <div className="row-between">
+                <span className="stat-sub">
+                  宿主机共享卷{' '}
+                  <span className={`badge ${paths.sharedAvailable ? 'badge-ok' : 'badge-neutral'}`} style={{ marginLeft: 4, fontSize: 10, padding: '1px 6px' }}>
+                    {paths.sharedAvailable ? '已挂载' : '未挂载'}
+                  </span>
+                </span>
+                <button
+                  className="btn btn-ghost btn-sm mono"
+                  style={{ padding: '2px 8px', fontSize: 11.5, borderRadius: 999 }}
+                  onClick={async () => {
+                    const ok = await copyToClipboard(paths.sharedDir);
+                    notify(ok ? 'ok' : 'err', ok ? `已复制 ${paths.sharedDir}` : '复制失败');
+                  }}
+                >
+                  {paths.sharedDir} <Copy size={11} />
+                </button>
+              </div>
             </div>
           </div>
         </div>

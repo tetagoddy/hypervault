@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Copy, Edit3, FolderOpen, Pause, Play, Plus, QrCode, Trash2, X } from 'lucide-react';
+import { Copy, Edit3, FolderOpen, HardDrive, Pause, Play, Plus, QrCode, Trash2, X } from 'lucide-react';
 import { AccountStorageItem, AccountView, apiFetch, copyToClipboard, formatBytes } from '../api';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { FolderPickerModal } from '../components/FolderPickerModal';
 import { QRModal } from '../components/QRModal';
 
 const IPV4_RE = /^(\d{1,3}\.){3}\d{1,3}$/;
@@ -12,6 +13,7 @@ export function AccountsPage({
   autoQRId,
   onClearAutoQR,
   onViewBackups,
+  onOpenDrive,
   onRefresh,
   notify,
 }: {
@@ -20,16 +22,23 @@ export function AccountsPage({
   autoQRId: string | null;
   onClearAutoQR: () => void;
   onViewBackups: (accountId: string) => void;
+  onOpenDrive: (accountId: string) => void;
   onRefresh: () => Promise<void>;
   notify: (k: 'ok' | 'err' | 'info', t: string) => void;
 }) {
   const [creating, setCreating] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newLabel, setNewLabel] = useState('');
+  const [newDisplayName, setNewDisplayName] = useState('');
+  const [newStorageDir, setNewStorageDir] = useState('');
   const [qrAccountId, setQrAccountId] = useState<string | null>(null);
   const [qrOverride, setQrOverride] = useState<AccountView | null>(null);
   const [targetInputs, setTargetInputs] = useState<Record<string, string>>({});
   const [editTarget, setEditTarget] = useState<AccountView | null>(null);
   const [editLabel, setEditLabel] = useState('');
   const [editDisplayName, setEditDisplayName] = useState('');
+  const [editStorageDir, setEditStorageDir] = useState('');
+  const [pickerMode, setPickerMode] = useState<'create' | 'edit' | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<AccountView | null>(null);
   const [busyAcct, setBusyAcct] = useState<string | null>(null);
@@ -70,14 +79,22 @@ export function AccountsPage({
     return () => window.removeEventListener('keydown', onKey);
   }, [editTarget]);
 
-  const createAccount = async (andScan = false) => {
+  const createAccount = async (andScan = false, custom?: { label?: string; displayName?: string; storageDirName?: string }) => {
     setCreating(true);
     try {
       const res = await apiFetch<AccountView>('/api/v1/accounts', {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify({
+          label: custom?.label?.trim() || '',
+          displayName: custom?.displayName?.trim() || '',
+          storageDirName: custom?.storageDirName?.trim() || '',
+        }),
       });
       await onRefresh();
+      setCreateOpen(false);
+      setNewLabel('');
+      setNewDisplayName('');
+      setNewStorageDir('');
       if (andScan) {
         await apiFetch(`/api/v1/accounts/${res.id}/qr/start`, { method: 'POST' });
         setQrOverride(res);
@@ -176,7 +193,7 @@ export function AccountsPage({
           <h1 className="page-title">小米账号</h1>
           <p className="page-desc">支持多小米账号并行接收，各自拥有独立备份目录、设备证书与端口。</p>
         </div>
-        <button className="btn btn-primary" onClick={() => void createAccount(false)} disabled={creating}>
+        <button className="btn btn-primary" onClick={() => setCreateOpen(true)} disabled={creating}>
           <Plus size={15} /> {creating ? '创建中...' : '添加账号槽位'}
         </button>
       </div>
@@ -204,9 +221,15 @@ export function AccountsPage({
                     ) : (
                       <span className="badge badge-neutral">待扫码</span>
                     )}
+                    {acct.peers && acct.peers.length > 0 && (
+                      <span className="badge badge-accent">{acct.peers.length} 台在线</span>
+                    )}
                   </div>
                   <div className="stat-sub" style={{ marginTop: 3 }}>
                     NAS 广播名：<strong style={{ color: 'var(--text-2)' }}>{acct.displayName}</strong>
+                  </div>
+                  <div className="stat-sub mono" style={{ marginTop: 2, fontSize: 11.5 }}>
+                    目录：{acct.storageDirName === '.' ? '主存储根目录 (/)' : acct.storageDirName}
                   </div>
                 </div>
                 <button
@@ -215,6 +238,7 @@ export function AccountsPage({
                     setEditTarget(acct);
                     setEditLabel(acct.label);
                     setEditDisplayName(acct.displayName);
+                    setEditStorageDir(acct.storageDirName);
                   }}
                 >
                   <Edit3 size={12} /> 编辑
@@ -238,8 +262,10 @@ export function AccountsPage({
                   <span>发现与认证：{acct.engineRunning ? '运行中' : '未启动'}</span>
                 </div>
                 <div className="row" style={{ gap: 6 }}>
-                  <span className={`dot ${acct.smbRunning !== false ? 'ok' : 'danger'}`} />
-                  <span>存储服务：{acct.smbRunning !== false ? '运行中' : '未就绪'}</span>
+                  <span className={`dot ${acct.paused ? 'warn' : acct.smbRunning !== false ? 'ok' : 'danger'}`} />
+                  <span>
+                    存储服务：{acct.paused ? '已暂停' : acct.smbRunning !== false ? '运行中' : '未就绪'}
+                  </span>
                 </div>
                 <div>
                   账号：<span className="mono">{acct.userIdMasked || '未绑定'}</span>
@@ -306,6 +332,9 @@ export function AccountsPage({
                 <button className="btn btn-primary btn-sm" onClick={() => void startQR(acct.id)}>
                   <QrCode size={13} /> {acct.authenticated ? '重新扫码' : '扫码绑定'}
                 </button>
+                <button className="btn btn-sm" onClick={() => onOpenDrive(acct.id)}>
+                  <HardDrive size={13} /> 文件空间
+                </button>
                 <button className="btn btn-sm" onClick={() => onViewBackups(acct.id)}>
                   <FolderOpen size={13} />
                   {(() => {
@@ -336,6 +365,61 @@ export function AccountsPage({
         notify={notify}
       />
 
+      {createOpen && (
+        <div className="modal-backdrop" onClick={() => setCreateOpen(false)}>
+          <div className="modal" style={{ maxWidth: 440 }} onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+            <div className="row-between" style={{ marginBottom: 12 }}>
+              <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>添加小米账号槽位</h3>
+              <button className="btn btn-ghost btn-icon" onClick={() => setCreateOpen(false)} aria-label="关闭">
+                <X size={15} />
+              </button>
+            </div>
+            <div className="field">
+              <label>账号备注名称（可选）</label>
+              <input className="input" placeholder="例如：主力机、家人手机" value={newLabel} onChange={(e) => setNewLabel(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>手机端显示的 NAS 名称（可选）</label>
+              <input className="input" placeholder="留空使用系统默认名称" value={newDisplayName} onChange={(e) => setNewDisplayName(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>数据存储文件夹（可选，留空自动分配）</label>
+              <div className="row" style={{ flexWrap: 'nowrap' }}>
+                <input
+                  className="input mono"
+                  placeholder="例如：MyXiaomi 或 .（根目录）"
+                  value={newStorageDir}
+                  onChange={(e) => setNewStorageDir(e.target.value)}
+                />
+                <button type="button" className="btn btn-sm" onClick={() => setPickerMode('create')}>
+                  <FolderOpen size={13} /> 选择
+                </button>
+              </div>
+              <div className="stat-sub mono" style={{ marginTop: 6, fontSize: 11.5 }}>
+                路径：{newStorageDir.trim() === '.' ? '/storage/（顶层平级）' : `/storage/${newStorageDir.trim() || 'acct-xxxx'}/`}
+              </div>
+            </div>
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button className="btn" onClick={() => setCreateOpen(false)}>取消</button>
+              <button
+                className="btn"
+                disabled={creating}
+                onClick={() => void createAccount(false, { label: newLabel, displayName: newDisplayName, storageDirName: newStorageDir })}
+              >
+                仅创建槽位
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={creating}
+                onClick={() => void createAccount(true, { label: newLabel, displayName: newDisplayName, storageDirName: newStorageDir })}
+              >
+                <QrCode size={14} /> {creating ? '创建中...' : '创建并扫码'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {editTarget && (
         <div className="modal-backdrop" onClick={() => setEditTarget(null)}>
           <div className="modal" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
@@ -353,6 +437,23 @@ export function AccountsPage({
               <label>手机端显示的 NAS 名称</label>
               <input className="input" value={editDisplayName} onChange={(e) => setEditDisplayName(e.target.value)} />
             </div>
+            <div className="field">
+              <label>数据存储文件夹</label>
+              <div className="row" style={{ flexWrap: 'nowrap' }}>
+                <input
+                  className="input mono"
+                  value={editStorageDir}
+                  onChange={(e) => setEditStorageDir(e.target.value)}
+                  placeholder=". 表示主存储根目录"
+                />
+                <button type="button" className="btn btn-sm" onClick={() => setPickerMode('edit')}>
+                  <FolderOpen size={13} /> 选择
+                </button>
+              </div>
+              <div className="stat-sub" style={{ marginTop: 5, fontSize: 11.5 }}>
+                切换目录会重启该账号服务，不会删除原目录中的任何文件。
+              </div>
+            </div>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button className="btn" onClick={() => setEditTarget(null)}>取消</button>
               <button
@@ -361,12 +462,16 @@ export function AccountsPage({
                 onClick={async () => {
                   setSavingEdit(true);
                   try {
+                    const payload: Record<string, string> = {
+                      label: editLabel.trim(),
+                      displayName: editDisplayName.trim(),
+                    };
+                    if (editStorageDir.trim() && editStorageDir.trim() !== editTarget.storageDirName) {
+                      payload.storageDirName = editStorageDir.trim();
+                    }
                     await apiFetch(`/api/v1/accounts/${editTarget.id}`, {
                       method: 'PATCH',
-                      body: JSON.stringify({
-                        label: editLabel.trim(),
-                        displayName: editDisplayName.trim(),
-                      }),
+                      body: JSON.stringify(payload),
                     });
                     setEditTarget(null);
                     await onRefresh();
@@ -385,13 +490,29 @@ export function AccountsPage({
         </div>
       )}
 
+      <FolderPickerModal
+        open={pickerMode !== null}
+        currentAccountId={pickerMode === 'edit' ? editTarget?.id : undefined}
+        initialValue={pickerMode === 'edit' ? editStorageDir : newStorageDir}
+        onSelect={(val) => {
+          if (pickerMode === 'edit') setEditStorageDir(val);
+          else setNewStorageDir(val);
+        }}
+        onClose={() => setPickerMode(null)}
+        notify={notify}
+      />
+
       <ConfirmModal
         open={Boolean(deleteTarget)}
         title="移除小米账号槽位"
         message={deleteTarget ? `确认移除「${deleteTarget.label}」？将停止该账号的发现与存储进程并清理云端授权凭证。` : ''}
         confirmText="确认移除"
         danger
-        checkboxLabel="同时永久删除该账号目录下的所有备份文件"
+        checkboxLabel={
+          deleteTarget?.storageDirName === '.'
+            ? '同时清理 HyperVault 管理的备份与回收站目录（保留宿主机挂载根目录）'
+            : '同时永久删除该账号目录下的所有备份文件'
+        }
         defaultChecked={false}
         onCancel={() => setDeleteTarget(null)}
         onConfirm={async (deleteData) => {

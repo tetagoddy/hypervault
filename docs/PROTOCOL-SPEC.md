@@ -360,9 +360,9 @@ Strict JSON-RPC 2.0 (`"jsonrpc": "2.0"`), compact UTF-8 JSON, no duplicate keys 
 | Method | Params | Response Behavior |
 |---|---|---|
 | `distributedfile.init` | `[peer_did, ServiceRef]` (`handleName` matches `serverstatuslistener@-?\d+`) | Send two packets: (1) `result: null` for `req_id`; (2) callback request `<handleName>.onInitResult` with `[server_did_short, 0, SambaUserInfo]` |
-| `distributedfile.getPathInfo` | `[peer_did]` | Ensure `<account_root>/backups/.devices/<MarketName>--<device_id>/` (or active FUSE restore mount). Return `[{"mType":0,"mDiskName":"XiaomiStorage","mAbsolutePath":"/XiaomiStorage/backups/...","mTotalSize":total,"mAvailableSize":free,"mShowPathInfo":"","mSubPaths":[]}]` |
-| `distributedfile.isExist` | `[peer_did, dfs_abs_path]` | Strictly confine to account/device root; return boolean |
-| `distributedfile.removeDirectory` | `[peer_did, dfs_abs_path]` | Refuse finished backups (`end` present) and read-only restore mounts; permit `.descript_tmp.xml`, `restoring`, or incomplete metadata; return `0` or error `-32603` |
+| `distributedfile.getPathInfo` | `[peer_did]` | In flat `/storage` layout, ensure `backups/AllBackup`, `backups/AppBackup`, and allowlisted internal relative symlinks `.AllBackup`/`.AppBackup`, returning `mAbsolutePath: "/XiaomiStorage"` (or legacy `/XiaomiStorage/backups/devices/<MarketName>--<device_id>/` when legacy device dirs exist, or active FUSE restore mount). Return `[{"mType":0,"mDiskName":"XiaomiStorage","mAbsolutePath":"...","mTotalSize":total,"mAvailableSize":free,"mShowPathInfo":false,"mSubPaths":[]}]` |
+| `distributedfile.isExist` | `[peer_did, dfs_abs_path]` | Strictly confine to account/device root (allowing only `.AllBackup`/`.AppBackup` symlinks pointing inside `backups/`); return boolean |
+| `distributedfile.removeDirectory` | `[peer_did, dfs_abs_path]` | Refuse root/device directories, `backups/`/`.AllBackup`/`.AppBackup` containers, finalized backups (`end` present on snapshot or any descendant), root-level hidden system entries, and read-only `.restore` mounts; move regular user folders/files atomically (O(1)) into unified `.hypervault-trash/` with `meta.json`; permit removing incomplete backup metadata; return `0` or error `-32603` |
 | `distributedfile.getFileMd5Async` | `[peer_did, dfs_abs_path, req_id]` | Return error `{"code": -32601, "message": "Use getFileMd5"}` (triggers client fallback to sync MD5) |
 | `distributedfile.getFileMd5` | `[peer_did, dfs_abs_path]` | Worker pool (`max_workers=2`), `O_NOFOLLOW`, stream 1 MiB chunks; compare `(st_size, st_mtime_ns)` before & after; retry up to 3 times with 300ms settle delay if actively flushing via SMB; return 32-char lowercase hex MD5 |
 | `distributedfile.sendCustomRequest` | `[peer_did, "android_type_monitor_folder", arg]` | Return success `-1` (declines folder monitoring) |
@@ -391,7 +391,7 @@ Every active Xiaomi account receives an isolated runtime directory strictly insi
 - `lock/msg.sock/` (`0700`)
 - `state/`, `cache/`, `run/`, `ncalrpc/` (`0755`)
 - `smbpasswd` (`0600`) — generated directly with NT hash `MD4(UTF-16LE(password))`
-- `smb.conf` (`0600`) — binds `127.0.0.1:<24460 + slot>`, SMB2_02–SMB3, `follow symlinks = no`, `wide links = no`, `disable netbios = yes`, `veto files = /.hypervault-managed/.hypervault-trash/`
+- `smb.conf` (`0600`) — binds `127.0.0.1:<24460 + slot>`, SMB2_02–SMB3, `follow symlinks = yes`, `wide links = no`, `disable netbios = yes`, `veto files = /.hypervault-managed/.hypervault-trash/`, plus `vfs_recycle` routing single-file deletions into `.hypervault-trash/.smb-recycle` (auto-ingested into the unified Web Recycle Bin)
 - `smbd.log` — never written to `/var/log/samba`
 
 A Go TCP proxy listens on `0.0.0.0:<SMB_PORT_BASE + slot>` and forwards bidirectionally to `127.0.0.1:<24460 + slot>`, metering atomic RX/TX bytes and rolling throughput.
@@ -400,7 +400,7 @@ A Go TCP proxy listens on `0.0.0.0:<SMB_PORT_BASE + slot>` and forwards bidirect
 
 ```
 <BACKUP_DIR>/<account_dir>/backups/
-  .devices/<SanitizedMarketName>--<device_id>/
+  devices/<SanitizedMarketName>--<device_id>/
     .AllBackup/<YYYYMMDD_HHMMSS>/
       descript.xml
       end
