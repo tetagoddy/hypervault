@@ -575,11 +575,11 @@ def test_udp_server_ascii_device_id_and_0x21_user_payload_mirror(tmp_path) -> No
                 sync_request=SyncRequest(
                     timestamp_ms=int(time.time() * 1000),
                     device=DeviceInfo(
-                        device_id=b"E76B6C32",
+                        device_id=b"A1B2C3D4",
                         has_account=True,
-                        account_id=b"61D5",
+                        account_id=b"A1B2",
                         device_type=1,
-                        name="tetaphone",
+                        name="MiPhone",
                         os_version="OS4.0",
                     ),
                     peer_connection_id=77,
@@ -589,7 +589,7 @@ def test_udp_server_ascii_device_id_and_0x21_user_payload_mirror(tmp_path) -> No
         frames = _exchange(sock, kcp, dec, addr, encode_mesh(DATA_TYPE_PHYSICAL, sync_req.encode()))
         assert frames[0].raw_control == 0x09 and frames[0].data_type == DATA_TYPE_PHYSICAL
         summaries = server.peer_summaries()
-        assert len(summaries) == 1 and summaries[0]["deviceId"] == "e76b6c32"
+        assert len(summaries) == 1 and summaries[0]["deviceId"] == "a1b2c3d4"
 
         # Establish authenticated logical session for 00150323
         phone_digest = b"\x66" * 32
@@ -669,7 +669,7 @@ def test_udp_server_ascii_device_id_and_0x21_user_payload_mirror(tmp_path) -> No
         # Send NetworkingSync using standard DATA_TYPE_ENCRYPTED_PAYLOAD (0x21)
         net_env = build_networking_sync(
             build_trusted_device_info(
-                device_name="tetaphone",
+                device_name="MiPhone",
                 device_digest=phone_digest,
                 account_uid=uid,
                 kcp_port=40000,
@@ -744,11 +744,11 @@ def test_udp_server_deduplicates_same_device_on_reconnect_port(tmp_path) -> None
                     sync_request=SyncRequest(
                         timestamp_ms=int(time.time() * 1000),
                         device=DeviceInfo(
-                            device_id=b"E76B6C32",
+                            device_id=b"A1B2C3D4",
                             has_account=True,
-                            account_id=b"61D5",
+                            account_id=b"A1B2",
                             device_type=1,
-                            name="tetaphone",
+                            name="MiPhone",
                             os_version="OS4.0",
                         ),
                         peer_connection_id=91,
@@ -809,7 +809,7 @@ def test_udp_server_deduplicates_same_device_on_reconnect_port(tmp_path) -> None
         summaries = server.peer_summaries()
         assert len(summaries) == 1
         assert summaries[0]["port"] == sock2.getsockname()[1]
-        assert summaries[0]["deviceId"] == "e76b6c32"
+        assert summaries[0]["deviceId"] == "a1b2c3d4"
     finally:
         sock1.close()
         sock2.close()
@@ -851,7 +851,7 @@ def test_peer_not_expired_during_active_dfs_and_screen_off_heartbeat(tmp_path) -
 
     # 1. Stale sn>0 PUSH from unknown port must drop silently without emitting peer_started
     stale_pkt = KCP_HEADER.pack(KCP_CONV, CMD_PUSH, 0, 16, 1, 34, 0, 4) + b"\x01\x02\x03\x04"
-    server._process_datagram(("192.168.8.184", 59834), stale_pkt)
+    server._process_datagram(("192.168.1.184", 59834), stale_pkt)
     assert not any(ev == "peer_started" for ev, _ in events)
     assert any(ev == "kcp_stale_session_dropped" for ev, _ in events)
     assert server.peer_summaries() == []
@@ -860,7 +860,7 @@ def test_peer_not_expired_during_active_dfs_and_screen_off_heartbeat(tmp_path) -
     now = time.time()
     stopped = []
     fake_ep = SimpleNamespace(last_activity=now - 5.0, stop=lambda: stopped.append(True))
-    peer = PeerState(addr=("192.168.8.184", 40001), peer_conn_id=10, authenticated=True, last_seen=now - 3700.0)
+    peer = PeerState(addr=("192.168.1.184", 40001), peer_conn_id=10, authenticated=True, last_seen=now - 3700.0)
     peer.logical[1] = LogicalSession(local_id=1, remote_id=1, logical_conn_id=1, dfs_endpoint=fake_ep)  # type: ignore[arg-type]
     server._peers[peer.addr] = peer
     with server._lock:
@@ -871,7 +871,7 @@ def test_peer_not_expired_during_active_dfs_and_screen_off_heartbeat(tmp_path) -
 
     # 3. SMB keepalive touch_peers_by_ip renews last_seen and prevents expiry
     fake_ep.last_activity = now - 3700.0
-    assert server.touch_peers_by_ip(["192.168.8.184"]) == 1
+    assert server.touch_peers_by_ip(["192.168.1.184"]) == 1
     with server._lock:
         expired = server._prune_stale_peers_locked(now)
     assert expired == []
@@ -879,12 +879,12 @@ def test_peer_not_expired_during_active_dfs_and_screen_off_heartbeat(tmp_path) -
     # 4. auth_idle_timeout=0 disables expiry for authenticated peers while unauthenticated still expire
     peer.last_seen = now - 100000.0
     fake_ep.last_activity = now - 100000.0
-    unauth = PeerState(addr=("192.168.8.199", 40002), peer_conn_id=0, authenticated=False, last_seen=now - 30.0)
+    unauth = PeerState(addr=("192.168.1.199", 40002), peer_conn_id=0, authenticated=False, last_seen=now - 30.0)
     server._peers[unauth.addr] = unauth
     server.update_protocol_settings(auth_idle_timeout=0.0)
     with server._lock:
         expired = server._prune_stale_peers_locked(now)
-    assert expired == ["192.168.8.199"]
+    assert expired == ["192.168.1.199"]
     assert peer.addr in server._peers
     assert unauth.addr not in server._peers
 
@@ -892,6 +892,6 @@ def test_peer_not_expired_during_active_dfs_and_screen_off_heartbeat(tmp_path) -
     server.update_protocol_settings(auth_idle_timeout=3600.0)
     with server._lock:
         expired = server._prune_stale_peers_locked(now)
-    assert expired == ["192.168.8.184"]
+    assert expired == ["192.168.1.184"]
     assert stopped == [True]
     assert peer.addr not in server._peers

@@ -60,7 +60,7 @@ def test_build_lyra_answer_and_parse_query():
     digest = bytes.fromhex("11223344" + "00" * 28)
     pkt = build_lyra_answer(
         device_digest=digest,
-        ip="192.168.8.234",
+        ip="192.168.1.100",
         kcp_port=49521,
         display_name="HV-NAS",
         account_uid="12345",
@@ -86,5 +86,5 @@ def test_build_lyra_answer_and_parse_query():
 
 
 def test_normalize_directed_targets():
-    targets = normalize_directed_targets(["192.168.8.10", "invalid", "192.168.8.10", "10.0.0.5", ""])
-    assert targets == ["192.168.8.10", "10.0.0.5"]
+    targets = normalize_directed_targets(["192.168.1.10", "invalid", "192.168.1.10", "10.0.0.5", ""])
+    assert targets == ["192.168.1.10", "10.0.0.5"]

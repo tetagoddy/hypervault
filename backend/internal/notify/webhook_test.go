@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hypervault-nas/hypervault/internal/config"
+	"github.com/tetagoddy/hypervault/internal/config"
 )
 
 func TestSendPresets(t *testing.T) {

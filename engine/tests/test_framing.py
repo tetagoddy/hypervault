@@ -52,11 +52,11 @@ def test_mesh_0x09_real_hyperos4_ascii_device_info():
             sync_request=SyncRequest(
                 timestamp_ms=1798612775524,
                 device=DeviceInfo(
-                    device_id=b"E76B6C32",
+                    device_id=b"A1B2C3D4",
                     has_account=True,
-                    account_id=b"61D5",
+                    account_id=b"A1B2",
                     device_type=1,
-                    name="tetaphone",
+                    name="MiPhone",
                     os_version="OS4.0",
                 ),
                 peer_connection_id=3965551484,
@@ -71,9 +71,9 @@ def test_mesh_0x09_real_hyperos4_ascii_device_info():
     assert decoded.physical is not None and decoded.physical.sync_request is not None
     dev = decoded.physical.sync_request.device
     assert dev is not None
-    assert dev.device_id == b"E76B6C32"
-    assert dev.account_id == b"61D5"
-    assert dev.name == "tetaphone"
+    assert dev.device_id == b"A1B2C3D4"
+    assert dev.account_id == b"A1B2"
+    assert dev.name == "MiPhone"
     assert dev.os_version == "OS4.0"
 
 
@@ -136,7 +136,7 @@ def test_networking_sync_trusted_device_info():
         device_digest=digest,
         account_uid="100001234",
         kcp_port=49521,
-        host_ip="192.168.8.234",
+        host_ip="192.168.1.100",
         uni_did="uuid-1234",
         trusted_group_info=proof,
     )
@@ -168,7 +168,7 @@ def test_networking_payload_module_prefix_unwrap_and_wrap():
         device_digest=b"\x11" * 32,
         account_uid="100001234",
         kcp_port=49521,
-        host_ip="192.168.8.234",
+        host_ip="192.168.1.100",
         uni_did="uuid-1234",
     )
     sync_pb = build_networking_sync(info)

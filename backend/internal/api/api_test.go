@@ -10,12 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hypervault-nas/hypervault/internal/accounts"
-	"github.com/hypervault-nas/hypervault/internal/auth"
-	"github.com/hypervault-nas/hypervault/internal/backup"
-	"github.com/hypervault-nas/hypervault/internal/config"
-	"github.com/hypervault-nas/hypervault/internal/diag"
-	"github.com/hypervault-nas/hypervault/internal/fuseview"
+	"github.com/tetagoddy/hypervault/internal/accounts"
+	"github.com/tetagoddy/hypervault/internal/auth"
+	"github.com/tetagoddy/hypervault/internal/backup"
+	"github.com/tetagoddy/hypervault/internal/config"
+	"github.com/tetagoddy/hypervault/internal/diag"
+	"github.com/tetagoddy/hypervault/internal/fuseview"
 )
 
 func TestHealthAndAuthFlow(t *testing.T) {
@@ -109,7 +109,7 @@ func TestPreviewSelfTestMetaAndWebhookEndpoints(t *testing.T) {
 		DataDir:      filepath.Join(tmp, "data"),
 		BackupDir:    filepath.Join(tmp, "backups"),
 		RunDir:       filepath.Join(tmp, "run"),
-		HostIP:       "192.168.8.234",
+		HostIP:       "192.168.1.100",
 		Settings: config.Settings{
 			DisplayName:    "TestNAS",
 			AllowCIDRs:     []string{"127.0.0.1/32"},

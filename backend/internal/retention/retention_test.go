@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hypervault-nas/hypervault/internal/backup"
-	"github.com/hypervault-nas/hypervault/internal/config"
+	"github.com/tetagoddy/hypervault/internal/backup"
+	"github.com/tetagoddy/hypervault/internal/config"
 )
 
 func TestEvaluateProtectsInProgressAndRestoreSources(t *testing.T) {

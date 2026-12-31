@@ -19,7 +19,7 @@ services:
       KCP_PORT_BASE: "49521"
       SMB_PORT_BASE: "1446"
       SMB_INNER_BASE: "24460"
-      HOST_IP: "192.168.8.240"
+      HOST_IP: "192.168.1.240"
       DISPLAY_NAME: "HyperVault NAS"
       WEB_ALLOW: "127.0.0.1/32 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ::1/128"
       TZ: Asia/Shanghai
@@ -28,7 +28,7 @@ services:
       - /volume1/docker/hypervault/backups:/backups
     networks:
       hv_macvlan:
-        ipv4_address: 192.168.8.240
+        ipv4_address: 192.168.1.240
 
 networks:
   hv_macvlan:
@@ -37,5 +37,5 @@ networks:
       parent: eth0
     ipam:
       config:
-        - subnet: 192.168.8.0/24
-          gateway: 192.168.8.1
+        - subnet: 192.168.1.0/24
+          gateway: 192.168.1.1

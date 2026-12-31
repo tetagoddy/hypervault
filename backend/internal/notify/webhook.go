@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hypervault-nas/hypervault/internal/config"
+	"github.com/tetagoddy/hypervault/internal/config"
 )
 
 // Event represents an operational notification emitted by HyperVault.

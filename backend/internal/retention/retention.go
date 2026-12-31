@@ -5,9 +5,9 @@ import (
 	"sort"
 	"time"
 
-	"github.com/hypervault-nas/hypervault/internal/backup"
-	"github.com/hypervault-nas/hypervault/internal/config"
-	"github.com/hypervault-nas/hypervault/internal/trash"
+	"github.com/tetagoddy/hypervault/internal/backup"
+	"github.com/tetagoddy/hypervault/internal/config"
+	"github.com/tetagoddy/hypervault/internal/trash"
 )
 
 // Candidate describes one snapshot selected by a retention policy.

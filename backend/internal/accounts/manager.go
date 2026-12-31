@@ -19,9 +19,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/hypervault-nas/hypervault/internal/config"
-	"github.com/hypervault-nas/hypervault/internal/diag"
-	"github.com/hypervault-nas/hypervault/internal/samba"
+	"github.com/tetagoddy/hypervault/internal/config"
+	"github.com/tetagoddy/hypervault/internal/diag"
+	"github.com/tetagoddy/hypervault/internal/samba"
 )
 
 // PeerInfo represents an online/discovered HyperOS phone bound to an account.

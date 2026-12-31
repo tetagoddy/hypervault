@@ -32,8 +32,8 @@ func TestSessionTokenAndCIDR(t *testing.T) {
 		t.Fatal("expected tampered token rejection")
 	}
 
-	cidrs := []string{"127.0.0.1/32", "192.168.8.0/24"}
-	if !IPAllowed("192.168.8.234", cidrs) {
+	cidrs := []string{"127.0.0.1/32", "192.168.1.0/24"}
+	if !IPAllowed("192.168.1.100", cidrs) {
 		t.Fatal("expected LAN IP to be allowed")
 	}
 	if IPAllowed("203.0.113.10", cidrs) {

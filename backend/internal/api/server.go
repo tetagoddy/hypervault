@@ -14,16 +14,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hypervault-nas/hypervault/internal/accounts"
-	"github.com/hypervault-nas/hypervault/internal/auth"
-	"github.com/hypervault-nas/hypervault/internal/backup"
-	"github.com/hypervault-nas/hypervault/internal/config"
-	"github.com/hypervault-nas/hypervault/internal/diag"
-	"github.com/hypervault-nas/hypervault/internal/fuseview"
-	"github.com/hypervault-nas/hypervault/internal/notify"
-	"github.com/hypervault-nas/hypervault/internal/retention"
-	"github.com/hypervault-nas/hypervault/internal/trash"
-	"github.com/hypervault-nas/hypervault/internal/webui"
+	"github.com/tetagoddy/hypervault/internal/accounts"
+	"github.com/tetagoddy/hypervault/internal/auth"
+	"github.com/tetagoddy/hypervault/internal/backup"
+	"github.com/tetagoddy/hypervault/internal/config"
+	"github.com/tetagoddy/hypervault/internal/diag"
+	"github.com/tetagoddy/hypervault/internal/fuseview"
+	"github.com/tetagoddy/hypervault/internal/notify"
+	"github.com/tetagoddy/hypervault/internal/retention"
+	"github.com/tetagoddy/hypervault/internal/trash"
+	"github.com/tetagoddy/hypervault/internal/webui"
 )
 
 type Server struct {

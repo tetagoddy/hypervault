@@ -135,7 +135,7 @@ export function AccountsPage({
   const addDirectedTarget = async (acct: AccountView) => {
     const ip = (targetInputs[acct.id] || '').trim();
     if (!IPV4_RE.test(ip)) {
-      notify('err', '请输入有效的 IPv4 地址，例如 192.168.8.102');
+      notify('err', '请输入有效的 IPv4 地址，例如 192.168.1.102');
       return;
     }
     setBusyAcct(acct.id);
@@ -272,7 +272,7 @@ export function AccountsPage({
                 <div className="row" style={{ flexWrap: 'nowrap' }}>
                   <input
                     className="input mono"
-                    placeholder="输入手机局域网 IP，例如 192.168.8.102"
+                    placeholder="输入手机局域网 IP，例如 192.168.1.102"
                     value={targetInputs[acct.id] || ''}
                     onChange={(e) => setTargetInputs((prev) => ({ ...prev, [acct.id]: e.target.value }))}
                     onKeyDown={(e) => {

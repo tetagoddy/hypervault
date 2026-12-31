@@ -1,4 +1,4 @@
-module github.com/hypervault-nas/hypervault
+module github.com/tetagoddy/hypervault
 
 go 1.23
 
