@@ -2,7 +2,7 @@
 
 > **MIT-Licensed, 100% Clean-Room** self-hosted Smart Storage backup receiver & LAN file space for **Xiaomi HyperOS (`3.0.305+` / `OS4.0`)** phones. Runs on **any Linux/Docker host or NAS** (`linux/amd64` + `linux/arm64`), including Synology DSM, QNAP, Unraid, TrueNAS Scale, fnOS, CasaOS, Debian/Ubuntu, and ARM64 SBCs.
 
-> **基于 MIT 协议、100% 洁净室自研** 的小米澎湃 OS（`3.0.305+` / `OS4.0`）智能存储 NAS 备份与局域网文件空间服务。支持任意 Linux/Docker 主机与 NAS（`amd64` / `arm64`）。
+> 小米澎湃 OS（`3.0.305+` / `OS4.0`）智能存储 NAS 备份与局域网文件空间服务。支持任意 Linux/Docker 主机与 NAS（`amd64` / `arm64`）。
 
 ## Quick Start / 快速开始
 
